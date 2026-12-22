@@ -1,4 +1,4 @@
-FROM docker.io/library/python:3.12-slim-trixie
+FROM docker.io/library/python:3.12-slim-trixie AS base
 
 USER root
 
@@ -22,11 +22,19 @@ COPY app/requirements.txt /app/requirements.txt
 
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY app /app
+COPY app/*.py /app/
+COPY app/static /app/static
+RUN mkdir -p /app/data && chown 1000:1000 /app/data
 
-RUN mkdir -p /app/data && \
-    chown -R 1000:1000 /app
+FROM base AS test
+COPY app/requirements-test.txt /app/
+RUN pip install --no-cache-dir -r requirements-test.txt
+COPY app/tests /app/tests
+COPY app/pytest.ini /app/
+USER 1000:1000
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider", "-q"]
 
+FROM base AS runtime
 USER 1000:1000
 
 EXPOSE 8000

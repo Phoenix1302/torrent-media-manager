@@ -1,4 +1,4 @@
-# Torrent Media Manager (v1.1.1)
+# Torrent Media Manager (v1.2.0)
 
 Веб-приложение для автоматизации загрузок через qBittorrent, глубокого анализа аудио/субтитров и распределения медиатеки по структуре папок Plex, Jellyfin и Emby.
 
@@ -47,7 +47,7 @@
                                   │ HTTP / SSE
                                   ▼
                 ┌───────────────────────────────────┐
-                │        FastAPI Core (v1.1.1)      │
+                │        FastAPI Core (v1.2.0)      │
                 │   - Bencode Torrent Parser        │
                 │   - MediaInspector (mkvmerge -J)  │
                 │   - Async Mux Worker + Tracker    │
@@ -81,7 +81,7 @@ chmod +x deploy.sh
 sudo ./deploy.sh
 ```
 
-> **Примечание об авто-миграции:** Если скрипт `deploy.sh` был запущен из `/root` или другой директории, он автоматически перенесет проект в `/opt/torrent-media-manager`, установит права `smbwriter` (`1000:1000`, `0775`) и продолжит сборку и запуск из `/opt`. Временную папку в `/root` после этого можно удалить (`rm -rf /root/torrent-media-manager`).
+При запуске из другого каталога образ собирается из текущего checkout. Конфигурация и БД остаются в `/opt/torrent-media-manager`. Для обновления остановите старый экземпляр, сохраните копию `.env` и каталога `data` вместе с WAL. Запускайте только один экземпляр приложения для каждой БД. Для magnet нужен клиент qBittorrent с поддержкой `stopCondition=MetadataReceived`.
 
 **Что делает скрипт:**
 - Проверяет ОС RHEL 10 и статус SELinux.
@@ -90,7 +90,7 @@ sudo ./deploy.sh
 - Автоматически определяет режим (Rootless с включением `loginctl enable-linger` или Root System Service).
 - Создает каталоги хранения (`/opt/torrent-media-manager/data`, `/mnt/dlc_data/...`, `/mnt/main_data/...`) и выставляет права `UID:GID 1000:1000` (smbwriter) и `1002:1003` (qbittorrent-nox).
 - Создает файл конфигурации `/opt/torrent-media-manager/.env` из `.env.example` с безопасными правами.
-- Собирает образ `localhost/torrent-media-manager_torrent-media-manager:v1.1.1`.
+- Собирает образ `localhost/torrent-media-manager_torrent-media-manager:v1.2.0`.
 - Устанавливает Quadlet unit-файл в `/etc/containers/systemd/` (или `~/.config/containers/systemd/`).
 - Перезагружает `systemd`, запускает сервис и проводит проверку работоспособности через `/api/health`.
 
@@ -112,13 +112,13 @@ cd /opt/torrent-media-manager
 1. Скопируйте файл в каталог systemd пользователя:
    ```bash
    mkdir -p ~/.config/containers/systemd
-   cp systemd/torrent-media-manager.container ~/.config/containers/systemd/
+   sed 's/multi-user.target/default.target/' systemd/torrent-media-manager.container > ~/.config/containers/systemd/torrent-media-manager.container
    ```
-2. Настройте файл переменных окружения `~/.config/torrent-media-manager/env` на основе `.env.example`:
+2. Настройте файл переменных окружения `/opt/torrent-media-manager/.env` на основе `.env.example`:
    ```bash
-   mkdir -p ~/.config/torrent-media-manager
-   cp .env.example ~/.config/torrent-media-manager/env
-   nano ~/.config/torrent-media-manager/env
+   mkdir -p /opt/torrent-media-manager
+   cp .env.example /opt/torrent-media-manager/.env
+   nano /opt/torrent-media-manager/.env
    ```
 3. Перезагрузите systemd и запустите сервис:
    ```bash
@@ -131,11 +131,11 @@ cd /opt/torrent-media-manager
 
 Сборка и запуск контейнера:
 ```bash
-podman build -t localhost/torrent-media-manager:v1.1.1 -f Containerfile .
+podman build -t localhost/torrent-media-manager:v1.2.0 -f Containerfile .
 podman run -d --name torrent-media-manager \
   --network host \
   -v ./data:/app/data:Z \
-  localhost/torrent-media-manager:v1.1.1
+  localhost/torrent-media-manager:v1.2.0
 ```
 
 Интерфейс доступен по адресу: `http://localhost:8000/`.
@@ -148,7 +148,8 @@ podman run -d --name torrent-media-manager \
 
 Запуск тестового набора внутри Podman:
 ```bash
-podman run --rm localhost/torrent-media-manager:v1.1.1 pytest -v /app/tests
+podman build --target test -t localhost/tmm-test -f Containerfile .
+podman run --rm --network none localhost/tmm-test
 ```
 
 ---

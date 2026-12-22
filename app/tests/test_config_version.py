@@ -11,20 +11,11 @@ import config
 
 
 class TestConfigVersion(unittest.TestCase):
-    def test_app_version_is_1_1_1(self):
-        self.assertTrue(hasattr(config, "APP_VERSION"))
-        self.assertEqual(config.APP_VERSION, "1.1.1")
-
-    def test_main_health_and_app_version(self):
-        # Read main.py directly to verify FastAPI title/version and /api/health return value
-        main_py = Path(__file__).resolve().parent.parent / "main.py"
-        content = main_py.read_text(encoding="utf-8")
-
-        self.assertIn('FastAPI(title="Torrent Media Manager", version="1.1.1")', content)
-        self.assertIn('"version": "1.1.1"', content)
-        self.assertIn('"status": "ok"', content)
-        self.assertIn('"app": "torrent-media-manager"', content)
-
+    def test_version(self):
+        import main
+        self.assertRegex(config.APP_VERSION, r'^\d+\.\d+\.\d+$')
+        self.assertEqual(main.app.version, config.APP_VERSION)
+        self.assertEqual(main.health()['version'], config.APP_VERSION)
 
     def test_user_and_permission_configs(self):
         self.assertTrue(hasattr(config, "PUID"))

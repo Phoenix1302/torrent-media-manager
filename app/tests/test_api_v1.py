@@ -262,7 +262,7 @@ def test_api_analyze_validation_errors():
 
     # 1. Neither magnet nor file
     resp = client.post("/api/analyze", data={"media_type": "movie"})
-    assert resp.status_code == 200
+    assert resp.status_code == 422
     assert resp.json()["status"] == "error"
     assert "Either magnet or torrent_file" in resp.json()["message"]
 
@@ -275,7 +275,7 @@ def test_api_analyze_validation_errors():
         data={"magnet": "magnet:?xt=urn:btih:12345", "media_type": "movie"},
         files=files,
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 422
     assert resp.json()["status"] == "error"
     assert "not both" in resp.json()["message"]
 
@@ -284,7 +284,7 @@ def test_api_analyze_validation_errors():
         "torrent_file": ("test.torrent", io.BytesIO(b""), "application/x-bittorrent"),
     }
     resp = client.post("/api/analyze", data={"media_type": "movie"}, files=files_empty)
-    assert resp.status_code == 200
+    assert resp.status_code == 422
     assert resp.json()["status"] == "error"
     assert "empty" in resp.json()["message"].lower()
 
@@ -292,7 +292,7 @@ def test_api_analyze_validation_errors():
         "torrent_file": ("bad.torrent", io.BytesIO(b"invalid bencode data"), "application/x-bittorrent"),
     }
     resp = client.post("/api/analyze", data={"media_type": "movie"}, files=files_bad)
-    assert resp.status_code == 200
+    assert resp.status_code == 422
     assert resp.json()["status"] == "error"
     assert "Failed to parse .torrent file" in resp.json()["message"]
 
@@ -322,7 +322,10 @@ def test_api_add_with_torrent_file(monkeypatch):
     )
 
     mock_add_qbit = MagicMock(return_value={"status": "ok", "message": "Success"})
-    mock_upsert = MagicMock()
+    mock_upsert = MagicMock(return_value=1)
+    monkeypatch.setattr(main, 'get_torrent_by_hash', lambda key: None)
+    monkeypatch.setattr(main, 'set_job_status_by_id', MagicMock())
+    monkeypatch.setattr(main.watcher, 'run_auto_import_once', lambda: None)
 
     monkeypatch.setattr(main, "add_torrent_file", mock_add_qbit)
     monkeypatch.setattr(main, "upsert_job", mock_upsert)
@@ -346,7 +349,7 @@ def test_api_add_with_torrent_file(monkeypatch):
     assert res["job"]["plex_title"] == "Interstellar"
 
     mock_add_qbit.assert_called_once()
-    assert mock_add_qbit.call_args[1]["stopped"] is False
+    assert mock_add_qbit.call_args[1]["stopped"] is True
     assert mock_add_qbit.call_args[1]["category"] == "films"
 
     mock_upsert.assert_called_once()
@@ -360,7 +363,10 @@ def test_api_add_selective_with_torrent_file(monkeypatch):
     )
 
     mock_add_qbit = MagicMock(return_value={"status": "ok", "message": "Success", "stopped": True})
-    mock_upsert = MagicMock()
+    mock_upsert = MagicMock(return_value=1)
+    monkeypatch.setattr(main, 'get_torrent_by_hash', lambda key: None)
+    monkeypatch.setattr(main, 'set_job_status_by_id', MagicMock())
+    monkeypatch.setattr(main.watcher, 'run_auto_import_once', lambda: None)
 
     monkeypatch.setattr(main, "add_torrent_file", mock_add_qbit)
     monkeypatch.setattr(main, "upsert_job", mock_upsert)
@@ -398,7 +404,7 @@ def test_api_add_validation_errors():
 
     # 1. Neither magnet nor file
     resp = client.post("/api/add", data={"media_type": "movie"})
-    assert resp.status_code == 200
+    assert resp.status_code == 422
     assert resp.json()["status"] == "error"
 
     # 2. Both magnet and file
@@ -410,7 +416,7 @@ def test_api_add_validation_errors():
         data={"magnet": "magnet:?xt=urn:btih:12345", "media_type": "movie"},
         files=files,
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 422
     assert resp.json()["status"] == "error"
 
 
@@ -423,7 +429,7 @@ def test_sse_events_snapshot(monkeypatch):
     monkeypatch.setattr(main, "disk", lambda: {"status": "ok", "total": 1000, "used": 400, "free": 600})
 
     client = TestClient(main.app)
-    with client.stream("GET", "/api/events") as response:
+    with client.stream("GET", "/api/events?once=true") as response:
         assert response.status_code == 200
         assert "text/event-stream" in response.headers["content-type"]
 
@@ -471,9 +477,12 @@ def test_history_recorded_on_skip_mux(monkeypatch, tmp_path):
         "staging_path": str(tmp_path / "staging_10"),
     }
 
-    monkeypatch.setattr(main, "get_job_by_id", lambda jid: fake_job if jid == 10 else None)
+    database.upsert_job(fake_job['torrent_hash'], fake_job['media_type'], fake_job['title'], fake_job['plex_title'])
+    with database.get_conn() as conn:
+        conn.execute("UPDATE import_jobs SET id=?, staging_path=?, status=?", (10,fake_job['staging_path'],'needs_mux'))
+    conn.close()
     monkeypatch.setattr(main, "import_from_path", lambda **kw: {"imported": 1})
-    monkeypatch.setattr(main, "cleanup_path", lambda p: {"cleaned": True})
+    monkeypatch.setattr(main.watcher, "cleanup_path", lambda p: {"cleaned": True})
 
     client = TestClient(main.app)
     resp = client.post("/api/jobs/10/skip-mux")
@@ -506,9 +515,12 @@ def test_history_recorded_on_confirm_mux(monkeypatch, tmp_path):
         "staging_path": str(tmp_path / "staging_20"),
     }
 
-    monkeypatch.setattr(main, "get_job_by_id", lambda jid: fake_job if jid == 20 else None)
+    database.upsert_job(fake_job['torrent_hash'], fake_job['media_type'], fake_job['title'], fake_job['plex_title'])
+    with database.get_conn() as conn:
+        conn.execute("UPDATE import_jobs SET id=?, staging_path=?, status=?", (20,fake_job['staging_path'],'mux_review'))
+    conn.close()
     monkeypatch.setattr(main, "import_from_staging_result", lambda **kw: {"imported": 1})
-    monkeypatch.setattr(main, "cleanup_path", lambda p: {"cleaned": True})
+    monkeypatch.setattr(main.watcher, "cleanup_path", lambda p: {"cleaned": True})
 
     client = TestClient(main.app)
     resp = client.post("/api/jobs/20/confirm-mux")

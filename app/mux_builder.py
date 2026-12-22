@@ -13,6 +13,7 @@ def build_advanced_mkvmerge_cmd(
     default_audio_track_spec: tuple[int, int] | None = None,
     default_subtitle_track_spec: tuple[int, int] | None = None,
     track_order: list[str] | str | None = None,
+    forced_internal_subtitle_ids: list[int] | None = None,
 ) -> list[str]:
     """
     Constructs an advanced mkvmerge command with fine-grained track customization:
@@ -48,13 +49,15 @@ def build_advanced_mkvmerge_cmd(
         cmd.extend(["--subtitle-tracks", sub_ids_str])
 
     # Default flags on internal tracks (source 0)
-    if default_audio_track_spec and default_audio_track_spec[0] == 0:
-        cmd.extend(["--default-track-flag", f"{default_audio_track_spec[1]}:1"])
+    for ids, default in ((keep_internal_audio_ids, default_audio_track_spec),
+                         (keep_internal_subtitle_ids, default_subtitle_track_spec)):
+        if default is not None:
+            for tid in ids or []:
+                cmd.extend(['--default-track-flag', f'{tid}:{int(tuple(default) == (0, tid))}'])
+    if forced_internal_subtitle_ids is not None:
+        for tid in keep_internal_subtitle_ids or []:
+            cmd.extend(['--forced-display-flag', f'{tid}:{int(tid in forced_internal_subtitle_ids)}'])
 
-    if default_subtitle_track_spec and default_subtitle_track_spec[0] == 0:
-        cmd.extend(["--default-track-flag", f"{default_subtitle_track_spec[1]}:1"])
-
-    # Append primary video container
     cmd.append(str(video_file))
 
     # --- Source 1..N: External audio and subtitle files ---
@@ -69,7 +72,7 @@ def build_advanced_mkvmerge_cmd(
 
         # Determine default flag
         if default_audio_track_spec is not None:
-            is_default = (default_audio_track_spec == (current_source_idx, track_id))
+            is_default = (tuple(default_audio_track_spec) == (current_source_idx, track_id))
         else:
             is_default = bool(item.get("is_default", False))
 
@@ -102,7 +105,7 @@ def build_advanced_mkvmerge_cmd(
 
         # Determine default flag
         if default_subtitle_track_spec is not None:
-            is_default = (default_subtitle_track_spec == (current_source_idx, track_id))
+            is_default = (tuple(default_subtitle_track_spec) == (current_source_idx, track_id))
         else:
             is_default = bool(item.get("is_default", False))
 

@@ -459,6 +459,11 @@ def test_mux_api_endpoints(tmp_path: Path, monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    database.init_db()
+    database.upsert_job('hash99', 'anime', 'Test Show', 'Test Show')
+    with database.get_conn() as conn:
+        conn.execute("UPDATE import_jobs SET id=99, status='needs_mux'")
+    conn.close()
     # Mock database job
     fake_job = {
         "id": 99,

@@ -1,4 +1,9 @@
 import shutil
+import math
+from collections import defaultdict
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Lock
 
 from config import (
     DOWNLOAD_DISK_PATH,
@@ -34,7 +39,9 @@ def get_download_disk_usage():
 
 
 def get_torrent_remaining_bytes(torrent: dict):
-    total = int(torrent.get("total_size") or torrent.get("size") or 0)
+    if torrent.get('amount_left') is not None:
+        return max(0, int(torrent['amount_left']))
+    total = int(torrent.get('size') or torrent.get('total_size') or 0)
     downloaded = int(torrent.get("downloaded") or 0)
 
     if total <= 0:
@@ -53,7 +60,7 @@ def is_active_download(torrent: dict):
     return state in ACTIVE_DOWNLOAD_STATES
 
 
-def get_active_reserved_bytes(exclude_hash: str = ""):
+def get_active_reserved_bytes(exclude_hash="", torrents=None):
     """
     Возвращает условно зарезервированный активными загрузками объём.
 
@@ -64,7 +71,7 @@ def get_active_reserved_bytes(exclude_hash: str = ""):
     total_reserved = 0
     details = []
 
-    for torrent in list_torrents():
+    for torrent in list_torrents() if torrents is None else torrents:
         torrent_hash = torrent.get("hash") or ""
 
         if exclude_hash and torrent_hash == exclude_hash:
@@ -94,7 +101,7 @@ def get_active_reserved_bytes(exclude_hash: str = ""):
     }
 
 
-def get_available_download_bytes(exclude_hash: str = ""):
+def get_available_download_bytes(exclude_hash="", torrents=None):
     """
     Считает доступное место для запуска следующей загрузки.
 
@@ -107,7 +114,7 @@ def get_available_download_bytes(exclude_hash: str = ""):
       поэтому дополнительно вычитаем remaining активных торрентов.
     """
     usage = get_download_disk_usage()
-    active = get_active_reserved_bytes(exclude_hash=exclude_hash)
+    active = get_active_reserved_bytes(exclude_hash, torrents)
 
     if QBIT_PREALLOCATE_DISK_SPACE:
         active_reserved_used_in_formula = 0
@@ -143,9 +150,11 @@ def calculate_selected_files_size(torrent_hash: str, selected_file_ids: list[int
         if file_id not in selected_set:
             continue
 
-        total_size += int(item.get("size") or 0)
+        total_size += math.ceil(int(item['size']) * (1 - float(item.get('progress_raw', 0))))
         matched_ids.append(file_id)
 
+    if set(matched_ids) != selected_set:
+        raise ValueError('Не все файлы найдены в раздаче')
     return {
         "size": total_size,
         "matched_ids": matched_ids,
@@ -163,8 +172,7 @@ def get_job_required_download_bytes(job: dict, torrent: dict | None = None):
             selected_file_ids=[int(item) for item in selected_file_ids],
         )
 
-        if selected["size"] > 0:
-            return selected["size"]
+        return selected["size"]
 
     if torrent:
         return get_torrent_remaining_bytes(torrent)
@@ -172,17 +180,25 @@ def get_job_required_download_bytes(job: dict, torrent: dict | None = None):
     return 0
 
 
-def has_space_for_download(required_bytes: int, exclude_hash: str = ""):
-    available = get_available_download_bytes(exclude_hash=exclude_hash)
+class MediaSpaceError(RuntimeError):
+    pass
 
-    return {
-        "ok": int(required_bytes) <= int(available["available"]),
-        "required": int(required_bytes),
-        "available": int(available["available"]),
-        "free": int(available["free"]),
-        "reserve": int(available["reserve"]),
-        "preallocate": bool(available["preallocate"]),
-        "active_reserved": int(available["active_reserved"]),
-        "active_reserved_used_in_formula": int(available["active_reserved_used_in_formula"]),
-        "path": available["path"],
-    }
+
+_reservations = defaultdict(int)
+_lock = Lock()
+
+
+@contextmanager
+def reserve_media(folder, size):
+    root = Path(folder)
+    root.mkdir(parents=True, exist_ok=True)
+    device = root.stat().st_dev
+    with _lock:
+        if _reservations[device] + size > shutil.disk_usage(root).free:
+            raise MediaSpaceError(f'Недостаточно места: {root}, требуется {size} байт')
+        _reservations[device] += size
+    try:
+        yield
+    finally:
+        with _lock:
+            _reservations[device] -= size

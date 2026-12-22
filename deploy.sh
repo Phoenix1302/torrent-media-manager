@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Torrent Media Manager v1.1.1 — Automated Deployment Script
+# Torrent Media Manager v${APP_VERSION} — Automated Deployment Script
 # Target OS: Red Hat Enterprise Linux 10 (RHEL 10) / AlmaLinux 10 / Rocky Linux 10
 # Container Engine: Podman Quadlet (Systemd Service, Network=Host)
 # SELinux: Disabled
@@ -9,9 +9,9 @@
 set -euo pipefail
 
 APP_NAME="torrent-media-manager"
-APP_VERSION="1.1.1"
-IMAGE_TAG="localhost/torrent-media-manager_torrent-media-manager:v1.1.1"
-IMAGE_ALIAS="localhost/torrent-media-manager:v1.1.1"
+APP_VERSION=$(awk -F'"' '/^APP_VERSION = / {print $2}' "$(dirname "${BASH_SOURCE[0]}")/app/config.py")
+IMAGE_TAG="localhost/torrent-media-manager_torrent-media-manager:v${APP_VERSION}"
+IMAGE_ALIAS="localhost/torrent-media-manager:v${APP_VERSION}"
 OPT_DIR="/opt/torrent-media-manager"
 ORIG_DIR=""
 
@@ -90,51 +90,31 @@ check_system() {
 # ------------------------------------------------------------------------------
 ensure_canonical_location() {
   ORIG_DIR="${SCRIPT_DIR}"
-  if [[ "${SCRIPT_DIR}" != "${OPT_DIR}" ]]; then
-    log_warn "Скрипт запущен из '${ORIG_DIR}', а не из канонической папки '${OPT_DIR}'."
-    log_info "Автоматическое копирование файлов проекта в ${OPT_DIR}..."
-
-    if [[ "$(id -u)" -eq 0 ]]; then
+  # Build from this checkout; /opt holds persistent configuration and data.
+  if [[ ! -d "${OPT_DIR}" ]]; then
+    if [[ $(id -u) -eq 0 ]]; then
       mkdir -p "${OPT_DIR}"
-      if [[ -f "${OPT_DIR}/.env" ]]; then
-        cp -an "${ORIG_DIR}/." "${OPT_DIR}/" 2>/dev/null || cp -a "${ORIG_DIR}/." "${OPT_DIR}/"
-      else
-        cp -a "${ORIG_DIR}/." "${OPT_DIR}/"
-      fi
-      chown -R "${TARGET_UID}:${TARGET_GID}" "${OPT_DIR}"
-      chmod -R 775 "${OPT_DIR}"
     else
-      sudo mkdir -p "${OPT_DIR}"
-      if [[ -f "${OPT_DIR}/.env" ]]; then
-        sudo cp -an "${ORIG_DIR}/." "${OPT_DIR}/" 2>/dev/null || sudo cp -a "${ORIG_DIR}/." "${OPT_DIR}/"
-      else
-        sudo cp -a "${ORIG_DIR}/." "${OPT_DIR}/"
-      fi
-      sudo chown -R "${TARGET_UID}:${TARGET_GID}" "${OPT_DIR}"
-      sudo chmod -R 775 "${OPT_DIR}"
+      sudo install -d -o "$(id -u)" -g "$(id -g)" "${OPT_DIR}"
     fi
-
-    log_success "Код проекта успешно размещен в ${OPT_DIR}."
-    log_info "Переключение рабочей директории в ${OPT_DIR}..."
-    cd "${OPT_DIR}"
-    SCRIPT_DIR="${OPT_DIR}"
-  else
-    log_info "Каноническое размещение подтверждено: ${OPT_DIR}"
   fi
 }
 
-# ------------------------------------------------------------------------------
 # 3. Determine Deployment Mode (Rootless vs Root/System)
 # ------------------------------------------------------------------------------
 detect_mode() {
   if [[ "$(id -u)" -eq 0 ]]; then
     DEPLOY_MODE="system"
+    JOURNAL_ARGS=()
+    INSTALL_TARGET=multi-user.target
     QUADLET_DIR="/etc/containers/systemd"
     CONFIG_DIR="${OPT_DIR}"
     SYSTEMCTL_CMD="systemctl"
     log_info "Режим развертывания: SYSTEM (Root Service)"
   else
     DEPLOY_MODE="user"
+    JOURNAL_ARGS=(--user)
+    INSTALL_TARGET=default.target
     QUADLET_DIR="${HOME}/.config/containers/systemd"
     CONFIG_DIR="${OPT_DIR}"
     SYSTEMCTL_CMD="systemctl --user"
@@ -337,7 +317,9 @@ install_quadlet() {
   fi
 
   # Generate target container unit with exact environment file path and user IDs
-  sed -e "s|^EnvironmentFile=.*|EnvironmentFile=${ENV_FILE}|g" \
+  sed -e "s|^Image=.*|Image=${IMAGE_TAG}|" \
+      -e "s|^WantedBy=.*|WantedBy=${INSTALL_TARGET}|" \
+      -e "s|^EnvironmentFile=.*|EnvironmentFile=${ENV_FILE}|g" \
       -e "s|^User=.*|User=${TARGET_UID}:${TARGET_GID}|g" \
       -e "s|^GroupAdd=.*|GroupAdd=${SUPPLEMENTARY_GIDS}|g" \
       "${SRC_UNIT}" > "${QUADLET_TARGET}"
@@ -365,7 +347,7 @@ start_service() {
     ${SYSTEMCTL_CMD} status "${APP_NAME}" --no-pager || true
     echo ""
     log_error "Последние записи журнала:"
-    journalctl ${DEPLOY_MODE:+--user} -u "${APP_NAME}" -n 25 --no-pager || true
+    journalctl "${JOURNAL_ARGS[@]}" -u "${APP_NAME}" -n 25 --no-pager || true
     exit 1
   fi
 }
@@ -393,10 +375,15 @@ verify_health() {
 
   if [[ ${HEALTH_OK} -eq 1 ]]; then
     HEALTH_DATA=$(curl -s http://127.0.0.1:8000/api/health)
+    if ! grep -Eq "\\\"version\\\":[[:space:]]*\\\"${APP_VERSION}\\\"" <<< "$HEALTH_DATA"; then
+      log_error "Unexpected running version"
+      return 1
+    fi
     log_success "Health check пройден! Ответ: ${HEALTH_DATA}"
   else
     log_warn "Health check не ответил 200 за отведенное время (код: ${HTTP_CODE})."
-    log_warn "Проверьте логи командой: journalctl ${DEPLOY_MODE:+--user} -u ${APP_NAME} -f"
+    log_warn "Проверьте логи командой: journalctl "${JOURNAL_ARGS[@]}" -u ${APP_NAME} -f"
+    return 1
   fi
 }
 
@@ -424,7 +411,7 @@ show_summary() {
   fi
   echo -e "${C_BOLD}Полезные команды управления:${C_RESET}"
   echo -e "  • Статус сервиса:  ${C_YELLOW}${SYSTEMCTL_CMD} status ${APP_NAME}${C_RESET}"
-  echo -e "  • Журнал логов:    ${C_YELLOW}journalctl ${DEPLOY_MODE:+--user} -u ${APP_NAME} -f${C_RESET}"
+  echo -e "  • Журнал логов:    ${C_YELLOW}journalctl "${JOURNAL_ARGS[@]}" -u ${APP_NAME} -f${C_RESET}"
   echo -e "  • Перезапуск:      ${C_YELLOW}${SYSTEMCTL_CMD} restart ${APP_NAME}${C_RESET}"
   echo -e "  • Остановка:       ${C_YELLOW}${SYSTEMCTL_CMD} stop ${APP_NAME}${C_RESET}"
   echo -e "  • Обновление:      ${C_YELLOW}cd ${OPT_DIR} && git pull && ./deploy.sh${C_RESET}"
@@ -439,7 +426,8 @@ main() {
     deploy|install)
       print_banner
       check_system
-      load_user_ids
+      ENV_FILE="${OPT_DIR}/.env"
+    load_user_ids
       ensure_canonical_location
       detect_mode
       setup_directories
@@ -456,7 +444,7 @@ main() {
       ;;
     logs)
       detect_mode
-      journalctl ${DEPLOY_MODE:+--user} -u "${APP_NAME}" -f
+      journalctl "${JOURNAL_ARGS[@]}" -u "${APP_NAME}" -f
       ;;
     restart)
       detect_mode

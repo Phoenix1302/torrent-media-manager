@@ -1,4 +1,7 @@
 import asyncio
+from collections import deque
+from media_inspector import inspect_file_with_mkvmerge
+from space_manager import reserve_media
 import json
 import logging
 import re
@@ -17,6 +20,7 @@ from media_scan import (
     natural_sort_key,
     parse_episode_number_from_filename,
     scan_release,
+    season_number,
 )
 from mux_builder import build_advanced_mkvmerge_cmd
 
@@ -122,7 +126,7 @@ class MuxProgressTracker:
 
     def get_all_active(self) -> dict[int, dict[str, Any]]:
         with self._lock:
-            return {jid: dict(data) for jid, data in self._jobs.items()}
+            return {jid: dict(data) for jid, data in self._jobs.items() if data["status"] == "muxing"}
 
     def clear_job(self, job_id: int) -> None:
         with self._lock:
@@ -188,9 +192,12 @@ def match_external_file(
     """
     video_episode = parse_episode_number_from_filename(video_file)
 
-    if video_episode is not None and video_episode in selected_episode_map:
-        return selected_episode_map[video_episode]
-
+    if selected_episode_map and video_episode is not None:
+        season = season_number(video_file)
+        candidates = [path for path in selected_files
+                      if parse_episode_number_from_filename(path) == video_episode
+                      and (season is None or season_number(path) in (season, None))]
+        return candidates[0] if len(candidates) == 1 else None
     return selected_order_map.get(video_index)
 
 
@@ -271,8 +278,8 @@ async def run_cmd_async_with_progress(
         stderr=asyncio.subprocess.PIPE,
     )
 
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
+    stdout_chunks = deque(maxlen=128)
+    stderr_chunks = deque(maxlen=128)
 
     async def read_stdout():
         buffer = ""
@@ -296,7 +303,13 @@ async def run_cmd_async_with_progress(
                 break
             stderr_chunks.append(chunk.decode("utf-8", errors="replace"))
 
-    await asyncio.gather(read_stdout(), read_stderr(), process.wait())
+    try:
+        async with asyncio.timeout(6 * 3600):
+            await asyncio.gather(read_stdout(), read_stderr(), process.wait())
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
 
     return {
         "returncode": process.returncode,
@@ -396,6 +409,8 @@ def _build_command_for_video(
             selected_episode_map=gdata["episode_map"],
             selected_order_map=gdata["order_map"],
         )
+        if not matched:
+            raise ValueError(f'Нет однозначного соответствия дорожки для {video_file.name}')
         if matched:
             matched_audio.append(
                 {
@@ -417,6 +432,8 @@ def _build_command_for_video(
             selected_episode_map=gdata["episode_map"],
             selected_order_map=gdata["order_map"],
         )
+        if not matched:
+            raise ValueError(f'Нет однозначного соответствия дорожки для {video_file.name}')
         if matched:
             matched_subtitles.append(
                 {
@@ -455,6 +472,7 @@ def _build_command_for_video(
             default_audio_track_spec=selected_tracks.get("default_audio_track_spec"),
             default_subtitle_track_spec=selected_tracks.get("default_subtitle_track_spec"),
             track_order=selected_tracks.get("track_order"),
+            forced_internal_subtitle_ids=selected_tracks.get('forced_internal_subtitle_ids'),
         )
 
     return cmd, matched_audio, matched_subtitles
@@ -470,7 +488,7 @@ async def mux_release_async(
     Asynchronously executes mkvmerge for all video files in staging_path with real-time progress.
     """
     staging = Path(staging_path)
-    scan = scan_release(staging)
+    scan = await asyncio.to_thread(scan_release, staging)
 
     video_items = scan.get("videos", [])
     video_files = [
@@ -487,9 +505,29 @@ async def mux_release_async(
     if tracker and job_id is not None:
         tracker.start_job(job_id=job_id, total_files=total_files, first_file_name=video_files[0].name)
 
-    result_dir = ensure_clean_result_dir(staging)
     audio_group_data, subtitle_group_data = _prepare_groups_for_matching(staging, scan, selected_tracks)
 
+    for group in audio_group_data + subtitle_group_data:
+        if not group['episode_map'] and len(group['files']) != len(video_files):
+            raise ValueError('Число внешних дорожек и серий различается')
+    names = [make_output_name(path) for path in video_files]
+    if len(set(names)) != len(names):
+        raise ValueError('Совпадают имена выходных файлов')
+    baseline = None
+    for video in video_files:
+        inspected = await asyncio.to_thread(inspect_file_with_mkvmerge, video)
+        signature = [(kind, t['id'], t.get('language'), t.get('name'))
+                     for kind in ('video_tracks', 'audio_tracks', 'subtitle_tracks')
+                     for t in inspected[kind]]
+        if baseline is not None and signature != baseline:
+            raise ValueError(f'Разный состав дорожек: {video.name}')
+        baseline = signature
+        for key, kind in [('keep_internal_audio_ids', 'audio_tracks'),
+                          ('keep_internal_subtitle_ids', 'subtitle_tracks')]:
+            if not set(selected_tracks.get(key) or []) <= {t['id'] for t in inspected[kind]}:
+                raise ValueError(f'Неизвестная дорожка: {video.name}')
+    result_dir = ensure_clean_result_dir(staging)
+    warnings = []
     items = []
 
     for index, video_file in enumerate(video_files):
@@ -513,9 +551,13 @@ async def mux_release_async(
             selected_tracks=selected_tracks,
         )
 
-        res = await run_cmd_async_with_progress(cmd, job_id=job_id, tracker=tracker)
-
-        if res["returncode"] != 0:
+        total_bytes = video_file.stat().st_size + sum(
+            track['path'].stat().st_size for track in matched_audio + matched_subtitles)
+        with reserve_media(result_dir, int(total_bytes * 1.05)):
+            res = await run_cmd_async_with_progress(cmd, job_id=job_id, tracker=tracker)
+        if res['returncode'] == 1:
+            warnings.append(res['stderr'] or res['stdout'])
+        if res["returncode"] not in (0, 1) or not output_file.is_file():
             raise RuntimeError(
                 f"mkvmerge failed for {video_file}\nSTDOUT:\n{res['stdout']}\nSTDERR:\n{res['stderr']}"
             )
@@ -528,6 +570,7 @@ async def mux_release_async(
                 current_file_name=video_file.name,
             )
 
+        await asyncio.to_thread(inspect_file_with_mkvmerge, output_file)
         items.append(
             {
                 "video": str(video_file),
@@ -558,6 +601,7 @@ async def mux_release_async(
         "result_dir": str(result_dir),
         "selected_tracks": selected_tracks,
         "items": items,
+        "warnings": warnings,
     }
 
     summary_path = result_dir / "mux_summary.json"
@@ -615,23 +659,25 @@ async def run_mux_job_async(
             status="mux_review",
             mux_result_path=mux_result.get("result_dir", ""),
             selected_tracks=selected_tracks,
-            error="",
+            error="; ".join(mux_result["warnings"])[:2000],
         )
 
         progress_tracker.complete_job(job_id)
         return mux_result
 
-    except Exception as exc:
+    except (Exception, asyncio.CancelledError) as exc:
         logger.exception("Background mux job %s failed: %s", job_id, exc)
         update_mux_selection(
             job_id=job_id,
-            status="error",
+            status="needs_mux",
             mux_result_path="",
             selected_tracks=selected_tracks,
-            error=str(exc),
+            error=str(exc) or "Склейка отменена",
         )
         progress_tracker.fail_job(job_id, str(exc))
-        raise
+        return {"status": "error"}
+    finally:
+        progress_tracker.clear_job(job_id)
 
 
 def has_result_files(staging_path: str | Path) -> bool:

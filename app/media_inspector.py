@@ -81,14 +81,14 @@ def inspect_file_with_mkvmerge(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                check=False,
+                check=False, timeout=60,
             )
         except FileNotFoundError as exc:
             raise RuntimeError(
                 "mkvmerge binary not found. Please install mkvtoolnix."
             ) from exc
 
-        if result.returncode != 0 and not result.stdout.strip():
+        if result.returncode not in (0, 1) or not result.stdout.strip():
             raise RuntimeError(
                 f"mkvmerge -J failed for {path} with code {result.returncode}:\n{result.stderr}"
             )
@@ -266,14 +266,7 @@ def scan_release_tracks(staging_path: Path | str) -> dict[str, Any]:
     if videos:
         first_video_path = Path(videos[0]["path"])
         if first_video_path.exists():
-            try:
-                internal_tracks = inspect_file_with_mkvmerge(first_video_path)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to inspect first video %s with mkvmerge: %s",
-                    first_video_path,
-                    exc,
-                )
+            internal_tracks = inspect_file_with_mkvmerge(first_video_path)
 
     result = dict(scan)
     result["internal_tracks"] = internal_tracks

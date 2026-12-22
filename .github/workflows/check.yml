@@ -1,0 +1,14 @@
+name: Check media manager
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n deploy.sh
+      - run: for file in app/static/*.js; do node --check "$file" || exit 1; done
+      - run: docker build --target test -t tmm-test -f Containerfile .
+      - run: docker run --rm --network none tmm-test ruff check --no-cache --select F821 .
+      - run: docker run --rm --network none tmm-test
+      - run: docker build -t tmm -f Containerfile .
+      - run: docker run --rm --network none tmm python -c 'import main; assert main.health()["version"] == main.app.version'

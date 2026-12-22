@@ -5,42 +5,42 @@ import os
 import re
 import shutil
 import time
+import base64
+import threading
+import requests
+import watcher
+import database as db
+from fastapi.responses import JSONResponse, HTMLResponse
 from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from guessit import guessit
 
-from config import APP_VERSION, UMASK, PUID, PGID
+from config import APP_VERSION, UMASK
 from database import (
     delete_job,
     get_job_by_id,
     init_db,
     list_history,
     list_jobs,
-    record_import_history,
     set_file_selection_result,
     set_job_status_by_id,
     update_mux_selection,
     upsert_job,
 )
-from importer import cleanup_path, import_from_path, import_from_staging_result
-from media_scan import scan_release
-from muxer import get_mux_progress, mux_release, progress_tracker, run_mux_job_async
+from importer import import_from_path, import_from_staging_result
+from muxer import get_mux_progress, progress_tracker, run_mux_job_async
 from qbit import (
     add_magnet,
-    add_magnet_and_find_hash,
+    get_torrent_by_hash,
     add_torrent_file,
     delete_torrent,
-    list_torrent_files,
+    list_torrent_files_no_pause as list_torrent_files,
     list_torrents,
     select_torrent_files,
-)
-from space_manager import (
-    calculate_selected_files_size,
-    has_space_for_download,
 )
 from tmdb import search_tmdb
 from title_cleaner import (
@@ -60,11 +60,36 @@ async def lifespan(app: FastAPI):
         pass
     init_db()
     start_watcher()
-    yield
+    try:
+        yield
+    finally:
+        tasks = list(mux_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if watcher.scheduler.running:
+            await asyncio.to_thread(watcher.scheduler.shutdown)
 
 
-app = FastAPI(title="Torrent Media Manager", version="1.1.1", lifespan=lifespan)
-# FastAPI(title="Torrent Media Manager", version="1.1.1")
+app = FastAPI(title="Torrent Media Manager", version=APP_VERSION, lifespan=lifespan)
+downloads = APIRouter(prefix='/api')
+mux = APIRouter(prefix='/api/jobs')
+mux_tasks = {}
+
+
+def failure(message, code=422):
+    return JSONResponse({'status': 'error', 'message': str(message)}, status_code=code)
+
+
+@app.exception_handler(db.JobConflict)
+async def conflict(request, exc):
+    return failure(exc, 409)
+
+
+@app.exception_handler(requests.RequestException)
+async def unavailable(request, exc):
+    return failure('qBittorrent недоступен', 503)
+
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -72,10 +97,13 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 def extract_info_hash_from_magnet(magnet: str) -> str:
     if not magnet:
         return ""
-    match = re.search(r"urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})", magnet)
-    if match:
-        return match.group(1).lower()
-    return ""
+    for xt in parse_qs(urlparse(magnet).query).get('xt', []):
+        token = xt.lower().removeprefix('urn:btih:')
+        if re.fullmatch('[0-9a-f]{40}', token):
+            return token
+        if re.fullmatch('[a-z2-7]{32}', token):
+            return base64.b32decode(token.upper()).hex()
+    return ''
 
 
 def extract_name_from_magnet(magnet: str) -> str:
@@ -224,9 +252,9 @@ def get_tmdb_query(raw_name: str, manual_query: str = "") -> str:
     return cleaned
 
 
-def normalize_media_type(media_type: str) -> str:
+def normalize_media_type(media_type: str, fallback="movie") -> str:
     if not media_type:
-        return "movie"
+        return fallback
     cleaned = str(media_type).strip().lower()
     category_to_type = {
         "films": "movie",
@@ -258,17 +286,7 @@ def normalize_media_type(media_type: str) -> str:
         "мультики": "cartoon",
         "мульт": "cartoon",
     }
-    return category_to_type.get(cleaned, "movie")
-
-
-def build_job_metadata(job: dict):
-    title = job.get("plex_title") or job.get("title")
-
-    return {
-        "title": title,
-        "original_title": job.get("title") or title,
-        "year": job.get("year") or "",
-    }
+    return category_to_type.get(cleaned, fallback)
 
 
 def parse_selected_tracks_json(value: str):
@@ -327,41 +345,6 @@ def get_category_for_media_type(media_type: str):
     return category_map.get(media_type, "media")
 
 
-def find_new_torrent_hash(before_hashes: set[str], raw_name: str = ""):
-    torrent_hash = ""
-
-    for _ in range(10):
-        after_torrents = list_torrents()
-        new_torrents = [
-            item for item in after_torrents
-            if item["hash"] not in before_hashes
-        ]
-
-        if new_torrents:
-            new_torrents = sorted(
-                new_torrents,
-                key=lambda item: item.get("added_on", 0),
-                reverse=True,
-            )
-            torrent_hash = new_torrents[0]["hash"]
-            break
-
-        if raw_name:
-            for item in after_torrents:
-                item_name = item.get("name") or ""
-
-                if item_name == raw_name or raw_name in item_name or item_name in raw_name:
-                    torrent_hash = item["hash"]
-                    break
-
-        if torrent_hash:
-            break
-
-        time.sleep(1)
-
-    return torrent_hash
-
-
 def format_bytes(value: int | float):
     try:
         value = float(value)
@@ -409,7 +392,7 @@ def get_main_data_disk_path():
 
 @app.get("/")
 def index():
-    return FileResponse("static/index.html")
+    return HTMLResponse(Path('static/index.html').read_text(encoding='utf-8').replace('__VERSION__', APP_VERSION))
 
 
 @app.get("/api/health")
@@ -417,7 +400,7 @@ def health():
     return {
         "status": "ok",
         "app": "torrent-media-manager",
-        "version": "1.1.1",
+        "version": APP_VERSION,
     }
 
 
@@ -456,38 +439,36 @@ def disk():
 
 
 
-@app.post("/api/analyze")
+@downloads.get('/clean-title')
+def clean_title(title: str):
+    return {'status': 'ok', 'cleaned_title': clean_release_title(title),
+            'recommended_media_type': recommend_media_type(title).media_type}
+
+
+@downloads.post('/analyze')
 async def analyze(
     magnet: str = Form(None),
     torrent_file: UploadFile = File(None),
     media_type: str = Form(...),
     manual_query: str = Form(""),
+    auto_type: bool = Form(False),
 ):
     has_file = torrent_file is not None and bool(getattr(torrent_file, "filename", None))
     has_magnet = bool(magnet and magnet.strip())
 
     if (has_file and has_magnet) or (not has_file and not has_magnet):
-        return {
-            "status": "error",
-            "message": "Either magnet or torrent_file must be provided, but not both",
-        }
+        return failure("Either magnet or torrent_file must be provided, but not both")
 
     media_type = normalize_media_type(media_type)
 
     if has_file:
         file_bytes = await torrent_file.read()
         if not file_bytes:
-            return {
-                "status": "error",
-                "message": "Uploaded .torrent file is empty",
-            }
+            return failure("Uploaded .torrent file is empty")
         try:
             parsed_torrent = parse_torrent_bytes(file_bytes)
         except Exception as exc:
-            return {
-                "status": "error",
-                "message": f"Failed to parse .torrent file: {exc}",
-            }
+            return failure(f"Failed to parse .torrent file: {exc}")
         raw_name = parsed_torrent.get("name") or ""
         info_hash = parsed_torrent.get("info_hash") or ""
     else:
@@ -503,6 +484,8 @@ async def analyze(
     rec = recommend_media_type(raw_name, candidates)
     recommended_media_type = rec.category
     rec_reason = rec.reason
+    if auto_type:
+        media_type = rec.media_type
 
     try:
         query = get_tmdb_query(raw_name, manual_query)
@@ -555,217 +538,54 @@ async def analyze(
     }
 
 
-@app.post("/api/add")
-async def add(
-    magnet: str = Form(None),
-    torrent_file: UploadFile = File(None),
-    media_type: str = Form(...),
-    title: str = Form(""),
-    plex_title: str = Form(""),
-    year: str = Form(""),
-    season: int = Form(1),
-    episode: int = Form(1),
-    episode_title: str = Form(""),
-    season_pack: bool = Form(False),
-    start_episode: int = Form(1),
+@downloads.post('/add')
+@downloads.post('/add-selective')
+def add(
+    request: Request, background_tasks: BackgroundTasks,
+    magnet: str = Form(''), torrent_file: UploadFile = File(None),
+    media_type: str = Form(...), title: str = Form(''), plex_title: str = Form(''),
+    year: str = Form(''), season: int = Form(1), episode: int = Form(1),
+    episode_title: str = Form(''), season_pack: bool = Form(False), start_episode: int = Form(1),
 ):
-    has_file = torrent_file is not None and bool(getattr(torrent_file, "filename", None))
-    has_magnet = bool(magnet and magnet.strip())
-
-    if (has_file and has_magnet) or (not has_file and not has_magnet):
-        return {
-            "status": "error",
-            "message": "Either magnet or torrent_file must be provided, but not both",
-        }
-
+    selective = request.url.path.endswith('/add-selective')
+    if bool(torrent_file and torrent_file.filename) == bool(magnet.strip()):
+        return failure('Either magnet or torrent_file must be provided, but not both')
     media_type = normalize_media_type(media_type)
     category = get_category_for_media_type(media_type)
-
-    if has_file:
-        file_bytes = await torrent_file.read()
-        if not file_bytes:
-            return {
-                "status": "error",
-                "message": "Uploaded .torrent file is empty",
-            }
+    if torrent_file:
+        data = torrent_file.file.read()
         try:
-            parsed_torrent = parse_torrent_bytes(file_bytes)
+            parsed = parse_torrent_bytes(data)
         except Exception as exc:
-            return {
-                "status": "error",
-                "message": f"Failed to parse .torrent file: {exc}",
-            }
-
-        torrent_hash = parsed_torrent.get("info_hash") or ""
-        if not torrent_hash:
-            return {
-                "status": "error",
-                "message": "Unable to extract info_hash from .torrent file",
-            }
-
-        raw_name = parsed_torrent.get("name") or ""
-        add_result = add_torrent_file(
-            file_bytes=file_bytes,
-            filename=torrent_file.filename or "upload.torrent",
-            category=category,
-            stopped=False,
-        )
+            return failure(f'Failed to parse .torrent file: {exc}')
+        key = parsed['info_hash']
+        name = parsed['name']
     else:
-        before_torrents = list_torrents()
-        before_hashes = {item["hash"] for item in before_torrents}
-
-        add_result = add_magnet(magnet, category)
-
-        raw_name = extract_name_from_magnet(magnet)
-        torrent_hash = find_new_torrent_hash(before_hashes, raw_name)
-
-    final_title = plex_title.strip() or title.strip() or clean_release_title(raw_name)
-
-    if not torrent_hash:
-        return {
-            "status": "added_but_job_not_created",
-            "message": "Torrent added, but hash was not found yet. Refresh torrents and create import job manually.",
-            "qbit": add_result,
-        }
-
-    upsert_job(
-        torrent_hash=torrent_hash,
-        media_type=media_type,
-        title=title.strip() or final_title,
-        plex_title=final_title,
-        year=year.strip(),
-        season=season,
-        episode=episode,
-        episode_title=episode_title.strip(),
-        season_pack=season_pack,
-        start_episode=start_episode,
-        file_selection_required=False,
-    )
-
-    return {
-        "status": "added",
-        "qbit": add_result,
-        "job": {
-            "torrent_hash": torrent_hash,
-            "media_type": media_type,
-            "plex_title": final_title,
-            "year": year,
-            "season": season,
-            "episode": episode,
-            "season_pack": season_pack,
-            "start_episode": start_episode,
-        },
-    }
-
-
-@app.post("/api/add-selective")
-async def add_selective(
-    magnet: str = Form(None),
-    torrent_file: UploadFile = File(None),
-    media_type: str = Form(...),
-    title: str = Form(""),
-    plex_title: str = Form(""),
-    year: str = Form(""),
-    season: int = Form(1),
-    episode: int = Form(1),
-    episode_title: str = Form(""),
-    season_pack: bool = Form(False),
-    start_episode: int = Form(1),
-):
-    has_file = torrent_file is not None and bool(getattr(torrent_file, "filename", None))
-    has_magnet = bool(magnet and magnet.strip())
-
-    if (has_file and has_magnet) or (not has_file and not has_magnet):
-        return {
-            "status": "error",
-            "message": "Either magnet or torrent_file must be provided, but not both",
-        }
-
-    media_type = normalize_media_type(media_type)
-    category = get_category_for_media_type(media_type)
-
-    if has_file:
-        file_bytes = await torrent_file.read()
-        if not file_bytes:
-            return {
-                "status": "error",
-                "message": "Uploaded .torrent file is empty",
-            }
-        try:
-            parsed_torrent = parse_torrent_bytes(file_bytes)
-        except Exception as exc:
-            return {
-                "status": "error",
-                "message": f"Failed to parse .torrent file: {exc}",
-            }
-
-        torrent_hash = parsed_torrent.get("info_hash") or ""
-        if not torrent_hash:
-            return {
-                "status": "error",
-                "message": "Unable to extract info_hash from .torrent file",
-            }
-
-        raw_name = parsed_torrent.get("name") or ""
-        result = add_torrent_file(
-            file_bytes=file_bytes,
-            filename=torrent_file.filename or "upload.torrent",
-            category=category,
-            stopped=True,
-        )
-    else:
-        before_torrents = list_torrents()
-        before_hashes = {item["hash"] for item in before_torrents}
-
-        result = add_magnet_and_find_hash(
-            magnet=magnet,
-            category=category,
-            stopped=True,
-            before_hashes=before_hashes,
-        )
-
-        torrent_hash = result.get("torrent_hash") or ""
-        raw_name = extract_name_from_magnet(magnet)
-
-    final_title = plex_title.strip() or title.strip() or clean_release_title(raw_name)
-
-    if not torrent_hash:
-        return {
-            "status": "added_but_job_not_created",
-            "message": "Torrent added in stopped mode, but hash was not found yet. Refresh torrents and create import job manually.",
-            "qbit": result,
-        }
-
-    upsert_job(
-        torrent_hash=torrent_hash,
-        media_type=media_type,
-        title=title.strip() or final_title,
-        plex_title=final_title,
-        year=year.strip(),
-        season=season,
-        episode=episode,
-        episode_title=episode_title.strip(),
-        season_pack=season_pack,
-        start_episode=start_episode,
-        file_selection_required=True,
-    )
-
-    return {
-        "status": "waiting_files",
-        "message": "Torrent added in stopped mode. Wait for metadata, then select files.",
-        "qbit": result,
-        "job": {
-            "torrent_hash": torrent_hash,
-            "media_type": media_type,
-            "plex_title": final_title,
-            "year": year,
-            "season": season,
-            "episode": episode,
-            "season_pack": season_pack,
-            "start_episode": start_episode,
-            "file_selection_required": True,
-        },
-    }
+        key = extract_info_hash_from_magnet(magnet)
+        if not key:
+            return failure('Для magnet нужен BTIH (hex или base32)')
+        name = extract_name_from_magnet(magnet)
+    label = plex_title.strip() or title.strip() or clean_release_title(name)
+    if get_torrent_by_hash(key):
+        return failure('Раздача уже есть в qBittorrent. Создайте задачу из списка раздач.', 409)
+    job = dict(torrent_hash=key, media_type=media_type, title=title.strip() or label,
+               plex_title=label, year=year.strip(), season=season, episode=episode,
+               episode_title=episode_title.strip(), season_pack=season_pack,
+               start_episode=start_episode, file_selection_required=selective)
+    jid = upsert_job(**job, initial_status='adding')
+    try:
+        if torrent_file:
+            result = add_torrent_file(file_bytes=data, filename=torrent_file.filename,
+                                      category=category, stopped=True)
+        else:
+            result = add_magnet(magnet, category)
+    except Exception as exc:
+        set_job_status_by_id(jid, 'error', str(exc))
+        return failure(exc, 503)
+    state = ('waiting_files' if selective else 'queued_space') if torrent_file else 'metadata'
+    set_job_status_by_id(jid, state)
+    background_tasks.add_task(watcher.run_auto_import_once)
+    return {'status': 'waiting_files' if selective else 'added', 'state': state, 'qbit': result, 'job': job}
 
 
 @app.get("/api/torrents")
@@ -844,59 +664,40 @@ def history(limit: int = 50):
     }
 
 
-@app.get("/api/events")
-async def sse_events(request: Request):
-    async def event_generator():
-        while True:
-            if await request.is_disconnected():
-                break
+_snapshot_lock = threading.Lock()
+_snapshot = {}
+_snapshot_time = 0.0
 
+
+def event_snapshot():
+    global _snapshot_time, _snapshot
+    with _snapshot_lock:
+        if time.monotonic() - _snapshot_time < 1 and _snapshot:
+            return _snapshot
+        state = {'type': 'tick', 'active_mux': progress_tracker.get_all_active(), 'disk': disk()}
+        for name, load in [('torrents', list_torrents), ('jobs', list_jobs)]:
             try:
-                try:
-                    torrent_list = list_torrents()
-                except Exception:
-                    torrent_list = []
-
-                try:
-                    job_list = list_jobs()
-                except Exception:
-                    job_list = []
-
-                try:
-                    active_mux = progress_tracker.get_all_active()
-                except Exception:
-                    active_mux = {}
-
-                try:
-                    disk_stat = disk()
-                except Exception:
-                    disk_stat = {}
-
-                payload = {
-                    "type": "tick",
-                    "torrents": torrent_list,
-                    "jobs": job_list,
-                    "active_mux": active_mux,
-                    "disk": disk_stat,
-                }
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                state[name] = load()
+                state[name + '_updated'] = time.time()
             except Exception:
-                pass
+                state[name] = None
+                state[name + '_updated'] = _snapshot.get(name + '_updated')
+        _snapshot = state
+        _snapshot_time = time.monotonic()
+        return state
 
-            try:
-                await asyncio.sleep(1)
-            except asyncio.CancelledError:
-                break
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+@app.get('/api/events')
+async def sse_events(request: Request, once: bool = False):
+    async def stream():
+        while not await request.is_disconnected():
+            payload = await asyncio.to_thread(event_snapshot)
+            yield f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
+            if once:
+                return
+            await asyncio.sleep(1)
+    return StreamingResponse(stream(), media_type='text/event-stream',
+                             headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
 
 
 @app.post("/api/jobs")
@@ -912,12 +713,10 @@ def create_job_for_existing_torrent(
     season_pack: bool = Form(False),
     start_episode: int = Form(1),
 ):
-    if not media_type or media_type == "movie":
-        torrent = get_torrent_by_hash(torrent_hash)
-        if torrent and torrent.get("category"):
-            media_type = normalize_media_type(torrent.get("category"))
-        else:
-            media_type = normalize_media_type(media_type)
+    if media_type == 'auto':
+        torrent = get_torrent_by_hash(torrent_hash) or {}
+        category = torrent.get('category')
+        media_type = normalize_media_type(category, recommend_media_type(title).media_type)
     else:
         media_type = normalize_media_type(media_type)
 
@@ -955,106 +754,32 @@ def delete_import_job(job_id: int):
     }
 
 
-@app.post("/api/jobs/{job_id}/select-files")
-def select_files_for_job(
-    job_id: int,
-    selected_file_ids_json: str = Form(...),
-):
+@app.post('/api/jobs/{job_id}/select-files')
+def select_files_for_job(job_id: int, background_tasks: BackgroundTasks,
+                         selected_file_ids_json: str = Form(...)):
     job = get_job_by_id(job_id)
-
     if not job:
-        return {
-            "status": "error",
-            "message": "Job not found",
-            "job_id": job_id,
-        }
-
-    torrent_hash = job.get("torrent_hash") or ""
-
-    if not torrent_hash:
-        return {
-            "status": "error",
-            "message": "Job has no torrent_hash",
-            "job_id": job_id,
-        }
-
-    selected_file_ids = parse_selected_file_ids(selected_file_ids_json)
-
-    if not selected_file_ids:
-        return {
-            "status": "error",
-            "message": "No selected files",
-            "job_id": job_id,
-        }
-
+        return failure('Job not found', 404)
+    ids = parse_selected_file_ids(selected_file_ids_json)
+    if not ids:
+        return failure('No selected files')
+    db.claim_job(job_id, 'waiting_files', 'selecting')
     try:
-        selected_size_info = calculate_selected_files_size(
-            torrent_hash=torrent_hash,
-            selected_file_ids=selected_file_ids,
-        )
-
-        selected_size = int(selected_size_info.get("size") or 0)
-        space_check = has_space_for_download(
-            required_bytes=selected_size,
-            exclude_hash=torrent_hash,
-        )
-
-        should_start_now = bool(space_check.get("ok"))
-
-        result = select_torrent_files(
-            torrent_hash=torrent_hash,
-            selected_file_ids=selected_file_ids,
-            start_after_selection=should_start_now,
-        )
-
-        next_status = "waiting" if should_start_now else "queued_space"
-
-        set_file_selection_result(
-            job_id=job_id,
-            selected_file_ids=selected_file_ids,
-            status=next_status,
-        )
-
-        if should_start_now:
-            return {
-                "status": "ok",
-                "message": "Selected files were enabled and torrent was started",
-                "job_id": job_id,
-                "torrent_hash": torrent_hash,
-                "selected_file_ids": selected_file_ids,
-                "result": result,
-                "space": space_check,
-            }
-
-        return {
-            "status": "queued_space",
-            "message": "Ожидает свободного места",
-            "job_id": job_id,
-            "torrent_hash": torrent_hash,
-            "selected_file_ids": selected_file_ids,
-            "result": result,
-            "space": space_check,
-        }
-
+        confirmed = select_torrent_files(job['torrent_hash'], ids)
+        set_file_selection_result(job_id, confirmed, 'queued_space')
     except Exception as exc:
-        set_job_status_by_id(job_id, "error", str(exc))
+        set_job_status_by_id(job_id, 'waiting_files', str(exc))
+        return failure(exc, 422 if isinstance(exc, ValueError) else 503)
+    background_tasks.add_task(watcher.run_auto_import_once)
+    return {'status': 'queued_space', 'selected_file_ids': confirmed, 'job_id': job_id}
 
-        return {
-            "status": "error",
-            "message": str(exc),
-            "job_id": job_id,
-        }
 
-@app.get("/api/jobs/{job_id}/tracks")
+@mux.get("/{job_id}/tracks")
 def get_job_tracks(job_id: int):
     job = get_job_by_id(job_id)
 
     if not job:
-        return {
-            "status": "error",
-            "message": "Job not found",
-            "job_id": job_id,
-        }
+        return failure("Job not found", 404)
 
     ext_tracks = job.get("external_tracks") or {}
 
@@ -1067,145 +792,78 @@ def get_job_tracks(job_id: int):
     }
 
 
-@app.post("/api/jobs/{job_id}/skip-mux")
+def import_mux(job_id, confirm):
+    job = get_job_by_id(job_id)
+    if not job:
+        return failure('Job not found', 404)
+    expected = 'mux_review' if confirm else 'needs_mux'
+    if not job.get('staging_path'):
+        return failure('Job has no staging_path', 409)
+    db.claim_job(job_id, expected, 'importing')
+    try:
+        stage = job['staging_path']
+        if confirm:
+            result = import_from_staging_result(staging_path=stage, **watcher.import_args(job))
+        else:
+            result = import_from_path(source_path=stage, **watcher.import_args(job))
+        watcher.finish_import(job, result, 'confirm_mux' if confirm else 'skip_mux', stage)
+        return {'status': 'ok', 'result': result}
+    except Exception as exc:
+        set_job_status_by_id(job_id, expected, str(exc))
+        return failure(exc, 409)
+
+
+@mux.post('/{job_id}/skip-mux')
 def skip_mux_and_import(job_id: int):
-    job = get_job_by_id(job_id)
+    return import_mux(job_id, False)
 
+
+@mux.post('/{job_id}/confirm-mux')
+def confirm_mux(job_id: int):
+    return import_mux(job_id, True)
+
+
+@mux.post('/{job_id}/cancel-mux')
+async def cancel_mux(job_id: int):
+    task = mux_tasks.get(job_id)
+    if not task or task.done():
+        return failure('Нет активной склейки', 409)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    return {'status': 'ok'}
+
+
+@mux.post('/{job_id}/start-mux')
+async def start_mux(job_id: int, selected_tracks_json: str = Form(...)):
+    job = await asyncio.to_thread(get_job_by_id, job_id)
     if not job:
-        return {
-            "status": "error",
-            "message": "Job not found",
-            "job_id": job_id,
-        }
-
-    staging_path = job.get("staging_path") or ""
-
-    if not staging_path:
-        return {
-            "status": "error",
-            "message": "Job has no staging_path",
-            "job_id": job_id,
-        }
-
+        return failure('Job not found', 404)
+    if not job.get('staging_path'):
+        return failure('Job has no staging_path', 409)
     try:
-        set_job_status_by_id(job_id, "importing", "")
-
-        result = import_from_path(
-            source_path=staging_path,
-            media_type=job["media_type"],
-            metadata=build_job_metadata(job),
-            season=int(job["season"] or 1),
-            episode=int(job["episode"] or 1),
-            episode_title=job["episode_title"] or "",
-            season_pack=bool(job["season_pack"]),
-            start_episode=int(job["start_episode"] or 1),
-        )
-
-        cleanup = cleanup_path(staging_path)
-
-        record_import_history(job, details={"result": result, "cleanup": cleanup, "mode": "skip_mux"})
-
-        delete_job(job_id)
-
-        return {
-            "status": "ok",
-            "message": "Imported without mux",
-            "result": result,
-            "cleanup": cleanup,
-        }
-
-    except Exception as exc:
-        set_job_status_by_id(job_id, "error", str(exc))
-
-        return {
-            "status": "error",
-            "message": str(exc),
-            "job_id": job_id,
-        }
-
-
-@app.post("/api/jobs/{job_id}/start-mux")
-async def start_mux(
-    job_id: int,
-    selected_tracks_json: str = Form(...),
-):
-    job = get_job_by_id(job_id)
-
-    if not job:
-        return {
-            "status": "error",
-            "message": "Job not found",
-            "job_id": job_id,
-        }
-
-    staging_path = job.get("staging_path") or ""
-
-    if not staging_path:
-        return {
-            "status": "error",
-            "message": "Job has no staging_path",
-            "job_id": job_id,
-        }
-
+        tracks = parse_selected_tracks_json(selected_tracks_json)
+    except (ValueError, TypeError) as exc:
+        return failure(exc)
+    await asyncio.to_thread(db.claim_job, job_id, 'needs_mux', 'muxing')
     try:
-        selected_tracks = parse_selected_tracks_json(selected_tracks_json)
-
-        update_mux_selection(
-            job_id=job_id,
-            status="muxing",
-            mux_result_path="",
-            selected_tracks=selected_tracks,
-            error="",
-        )
-
-        # Initialize progress tracker with file count
-        scan = scan_release(staging_path)
-        total_files = scan.get("video_count", 0)
-        first_video_name = scan["videos"][0]["name"] if scan.get("videos") else ""
-        progress_tracker.start_job(job_id=job_id, total_files=total_files, first_file_name=first_video_name)
-
-        # Spawn asynchronous background task
-        asyncio.create_task(
-            run_mux_job_async(
-                job_id=job_id,
-                staging_path=staging_path,
-                selected_tracks=selected_tracks,
-            )
-        )
-
-        return {
-            "status": "started",
-            "message": "Muxing started in background",
-            "job_id": job_id,
-        }
-
+        update_mux_selection(job_id=job_id, status='muxing', selected_tracks=tracks)
+        task = asyncio.create_task(run_mux_job_async(job_id=job_id, staging_path=job['staging_path'],
+                                                     selected_tracks=tracks))
+        mux_tasks[job_id] = task
+        task.add_done_callback(lambda done: mux_tasks.pop(job_id, None))
     except Exception as exc:
-        update_mux_selection(
-            job_id=job_id,
-            status="error",
-            mux_result_path="",
-            selected_tracks={},
-            error=str(exc),
-        )
-
-        return {
-            "status": "error",
-            "message": str(exc),
-            "job_id": job_id,
-        }
+        set_job_status_by_id(job_id, 'needs_mux', str(exc))
+        return failure(exc, 503)
+    return {'status': 'started', 'message': 'Muxing started in background', 'job_id': job_id}
 
 
-@app.get("/api/jobs/{job_id}/mux-progress")
+@mux.get("/{job_id}/mux-progress")
 def get_job_mux_progress(job_id: int):
     progress = get_mux_progress(job_id)
     if progress is None:
         job = get_job_by_id(job_id)
         if not job:
-            return {
-                "status": "error",
-                "message": "Job not found",
-                "job_id": job_id,
-            }
+            return failure("Job not found", 404)
         status = job.get("status") or ""
         is_done = status in {"mux_review", "imported"}
         return {
@@ -1222,58 +880,5 @@ def get_job_mux_progress(job_id: int):
     return progress
 
 
-@app.post("/api/jobs/{job_id}/confirm-mux")
-def confirm_mux(job_id: int):
-    job = get_job_by_id(job_id)
-
-    if not job:
-        return {
-            "status": "error",
-            "message": "Job not found",
-            "job_id": job_id,
-        }
-
-    staging_path = job.get("staging_path") or ""
-
-    if not staging_path:
-        return {
-            "status": "error",
-            "message": "Job has no staging_path",
-            "job_id": job_id,
-        }
-
-    try:
-        set_job_status_by_id(job_id, "importing", "")
-
-        result = import_from_staging_result(
-            staging_path=staging_path,
-            media_type=job["media_type"],
-            metadata=build_job_metadata(job),
-            season=int(job["season"] or 1),
-            episode=int(job["episode"] or 1),
-            episode_title=job["episode_title"] or "",
-            season_pack=bool(job["season_pack"]),
-            start_episode=int(job["start_episode"] or 1),
-        )
-
-        cleanup = cleanup_path(staging_path)
-
-        record_import_history(job, details={"result": result, "cleanup": cleanup, "mode": "confirm_mux"})
-
-        delete_job(job_id)
-
-        return {
-            "status": "ok",
-            "message": "Mux result imported",
-            "result": result,
-            "cleanup": cleanup,
-        }
-
-    except Exception as exc:
-        set_job_status_by_id(job_id, "error", str(exc))
-
-        return {
-            "status": "error",
-            "message": str(exc),
-            "job_id": job_id,
-        }
+app.include_router(downloads)
+app.include_router(mux)

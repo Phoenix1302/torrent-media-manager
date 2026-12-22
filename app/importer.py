@@ -1,7 +1,9 @@
 import os
 import re
 import shutil
-import time
+import tempfile
+from space_manager import reserve_media
+from media_scan import parse_episode_number_from_filename, VIDEO_EXTENSIONS, natural_sort_key
 from pathlib import Path
 
 from config import (
@@ -19,28 +21,10 @@ from config import (
 )
 
 
-VIDEO_EXTENSIONS = {
-    ".mkv",
-    ".mp4",
-    ".avi",
-    ".mov",
-    ".m4v",
-    ".ts",
-    ".webm",
-}
-
-
 def safe_name(name: str) -> str:
     name = re.sub(r'[\\/:*?"<>|]', "", name)
     name = re.sub(r"\s+", " ", name)
     return name.strip()
-
-
-def natural_sort_key(value: str):
-    return [
-        int(part) if part.isdigit() else part.lower()
-        for part in re.split(r"(\d+)", value)
-    ]
 
 
 def chmod_path(path: Path, mode: int):
@@ -152,10 +136,9 @@ def find_video_files(folder: str | Path):
         if "sample" in lower_name:
             continue
 
-        try:
-            if path.stat().st_size < 50 * 1024 * 1024:
-                continue
-        except OSError:
+        if path.relative_to(folder_path).parts[0] == 'Result':
+            continue
+        if path.stat().st_size == 0:
             continue
 
         candidates.append(path)
@@ -170,33 +153,6 @@ def find_largest_video_file(folder: str | Path):
         return None
 
     return max(candidates, key=lambda p: p.stat().st_size)
-
-
-def parse_episode_number_from_filename(path: Path):
-    stem = path.stem
-    text = stem.lower()
-
-    patterns = [
-        r"\bs\d{1,2}\s*e(?P<ep>\d{1,3})\b",
-        r"\b\d{1,2}x(?P<ep>\d{1,3})\b",
-        r"\be(?P<ep>\d{1,3})\b",
-        r"\bep\s*(?P<ep>\d{1,3})\b",
-        r"\bepisode\s*(?P<ep>\d{1,3})\b",
-        r"\bсерия\s*(?P<ep>\d{1,3})\b",
-        r"^\s*(?P<ep>\d{1,3})(?:\s|\.|-|_)",
-        r"^\s*(?P<ep>\d{1,3})$",
-    ]
-
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
-
-        if match:
-            episode = int(match.group("ep"))
-
-            if 1 <= episode <= 300:
-                return episode
-
-    return None
 
 
 def build_movie_target(metadata: dict, source_file: Path, root_path: str):
@@ -237,68 +193,52 @@ def build_show_target(
     return Path(root_path) / show_folder / season_folder / file_name
 
 
+def same_contents(source, target):
+    if source.samefile(target):
+        return True
+    if source.stat().st_size != target.stat().st_size:
+        return False
+    with source.open('rb') as src, target.open('rb') as dst:
+        for chunk in iter(lambda: src.read(1024 * 1024), b''):
+            if chunk != dst.read(len(chunk)):
+                return False
+        return not dst.read(1)
+
+
 def import_file(source: Path, target: Path, import_mode_override: str | None = None):
     ensure_parent_dir(target)
-
+    result = {'source': str(source), 'target': str(target)}
+    if not source.stat().st_size:
+        raise ValueError(f'Empty source: {source}')
     if target.exists():
-        try:
-            target_size = target.stat().st_size
-            source_size = source.stat().st_size
-            if target_size == source_size and target_size > 0:
-                apply_import_permissions(target)
-                print(f"[importer] Target already exists with matching size ({round(target_size / 1048576, 1)} MB), skipping: {target.name}", flush=True)
-                return {
-                    "status": "exists",
-                    "source": str(source),
-                    "target": str(target),
-                }
-            else:
-                print(f"[importer] Target exists but size mismatch (partial file: {round(target_size / 1048576, 1)} MB != {round(source_size / 1048576, 1)} MB), overwriting: {target.name}", flush=True)
-                target.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if same_contents(source, target):
+            return dict(result, status='exists')
+        raise FileExistsError(f'Конфликт с файлом медиатеки: {target}')
 
-    effective_mode = import_mode_override or IMPORT_MODE
-    size_mb = 0
-    try:
-        size_mb = round(source.stat().st_size / (1024 * 1024), 1)
-    except OSError:
-        pass
-
-    print(f"[importer] Transferring ({effective_mode}, {size_mb} MB): {source.name} -> {target.name}", flush=True)
-    t0 = time.monotonic()
-
-    if effective_mode == "move":
-        shutil.move(str(source), str(target))
-        method = "move"
-
-    elif effective_mode == "hardlink":
+    mode = import_mode_override or IMPORT_MODE
+    if mode in ('hardlink', 'move'):
         try:
             os.link(source, target)
-            method = "hardlink"
+        except FileExistsError:
+            raise
         except OSError:
-            shutil.copy2(source, target)
-            method = "copy_fallback"
+            pass  # Different devices: publish a verified private copy instead.
+        else:
+            return dict(result, status='imported', method=mode)
 
-    else:
-        shutil.copy2(source, target)
-        method = "copy"
-
-    duration = max(round(time.monotonic() - t0, 2), 0.01)
-    speed_mb = round(size_mb / duration, 1) if size_mb > 0 else 0
-    print(f"[importer] Done ({method}) in {duration}s (~{speed_mb} MB/s): {target.name}", flush=True)
-
-    apply_import_permissions(target)
-
-    if DELETE_SOURCE_AFTER_IMPORT and effective_mode == "copy":
-        source.unlink()
-
-    return {
-        "status": "imported",
-        "method": method,
-        "source": str(source),
-        "target": str(target),
-    }
+    with reserve_media(target.parent, source.stat().st_size), tempfile.TemporaryDirectory(
+        dir=target.parent, prefix='.import-'
+    ) as folder:
+        tmp = Path(folder) / 'partial'
+        shutil.copy2(source, tmp)
+        if not same_contents(source, tmp):
+            raise IOError(f'Copy verification failed: {source}')
+        apply_import_permissions(tmp)
+        with tmp.open('rb') as f:
+            os.fsync(f.fileno())
+        # Atomic no-clobber: even a concurrent publisher cannot replace an existing target.
+        os.link(tmp, target)
+    return dict(result, status='imported', method='copy' if mode == 'copy' else 'copy_fallback')
 
 
 def preview_movie_or_cartoon_from_path(source_path: str | Path, media_type: str, metadata: dict):
@@ -331,6 +271,9 @@ def preview_series_or_anime_from_path(
     metadata: dict,
     season: int = 1,
     start_episode: int = 1,
+    episode: int = 1,
+    episode_title: str = '',
+    season_pack: bool = False,
 ):
     source_root = Path(source_path)
     files = find_video_files(source_root)
@@ -347,7 +290,11 @@ def preview_series_or_anime_from_path(
     for source in files:
         parsed_episode = parse_episode_number_from_filename(source)
 
-        if parsed_episode is not None and parsed_episode not in used_episodes:
+        if len(files) == 1 and not season_pack:
+            episode = episode if episode != 1 or not parsed_episode else parsed_episode
+        elif parsed_episode in used_episodes:
+            raise ValueError(f'Повтор номера серии {parsed_episode}: {source}')
+        elif parsed_episode is not None:
             episode = parsed_episode
         else:
             while fallback_episode in used_episodes:
@@ -364,7 +311,7 @@ def preview_series_or_anime_from_path(
             root_path=root_path,
             season=season,
             episode=episode,
-            episode_title="",
+            episode_title=episode_title if len(files) == 1 else "",
         )
 
         items.append(
@@ -412,6 +359,7 @@ def preview_import_from_path(
             metadata=metadata,
             season=season,
             start_episode=start_episode or episode or 1,
+            episode=episode, episode_title=episode_title, season_pack=season_pack,
         )
 
     raise RuntimeError(f"Unknown media_type: {media_type}")

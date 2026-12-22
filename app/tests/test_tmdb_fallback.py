@@ -112,11 +112,12 @@ def test_api_analyze_returns_candidates_and_recommendation(monkeypatch):
     assert data["title_candidates"][1] == "Parasyte: The Maxim"
 
 
-def test_api_health_version_1_1_1():
+def test_api_health_version():
+    import config
     client = TestClient(main.app)
     resp = client.get("/api/health")
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "ok"
-    assert data["version"] == "1.1.1"
+    assert data["version"] == config.APP_VERSION
     assert data["app"] == "torrent-media-manager"

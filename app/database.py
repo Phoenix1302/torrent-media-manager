@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,44 +87,51 @@ def init_db():
     add_column_if_missing(conn, "import_jobs", "file_selection_done", "file_selection_done INTEGER DEFAULT 0")
     add_column_if_missing(conn, "import_jobs", "selected_file_ids_json", "selected_file_ids_json TEXT DEFAULT ''")
 
+    add_column_if_missing(conn, 'import_history', 'operation_id', 'operation_id INTEGER')
+    conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS import_operation ON import_history(operation_id)')
+    add_column_if_missing(conn, 'import_jobs', 'resume_status', "resume_status TEXT DEFAULT ''")
+    add_column_if_missing(conn, 'import_jobs', 'attempts', 'attempts INTEGER DEFAULT 0')
     conn.commit()
     conn.close()
 
     recover_interrupted_jobs()
 
 
+class JobConflict(RuntimeError):
+    pass
+
+
 def recover_interrupted_jobs():
-    """
-    Восстановление задач после перезапуска сервиса.
-    Если процесс упал во время copying / staging / muxing, сбрасываем статус в waiting / needs_mux,
-    чтобы задача не висела 'вечно в процессе'.
-    """
-    conn = get_conn()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        UPDATE import_jobs
-        SET status = 'waiting',
-            error = 'Процесс был прерван перезапуском сервиса, возобновление...'
-        WHERE status IN ('importing', 'staging')
-        """
-    )
-    if cursor.rowcount > 0:
-        print(f"[recovery] Reset {cursor.rowcount} interrupted job(s) from importing/staging to waiting", flush=True)
+    # One service instance owns the database. Never restart an unknown import as a download.
+    with closing(get_conn()) as conn, conn:
+        conn.execute("""UPDATE import_jobs SET status = CASE
+            WHEN status='selecting' THEN 'waiting_files'
+            WHEN status='muxing' THEN 'needs_mux'
+            WHEN status='checking' THEN resume_status
+            WHEN status='staging' THEN 'waiting'
+            WHEN status='importing' AND resume_status IN ('needs_mux','mux_review') THEN resume_status
+            ELSE 'error' END,
+            error='Interrupted operation: check source and destination before retry'
+            WHERE status IN ('checking','selecting','muxing','staging','importing','starting','adding')""")
+        conn.execute("""UPDATE import_jobs SET status='waiting_files'
+            WHERE file_selection_required=1 AND file_selection_done=0
+            AND status IN ('waiting','error','queued_space')""")
 
-    cursor.execute(
-        """
-        UPDATE import_jobs
-        SET status = 'needs_mux',
-            error = 'Склейка была прервана перезапуском сервиса, требуется повторный запуск'
-        WHERE status = 'muxing'
-        """
-    )
-    if cursor.rowcount > 0:
-        print(f"[recovery] Reset {cursor.rowcount} interrupted job(s) from muxing to needs_mux", flush=True)
 
-    conn.commit()
-    conn.close()
+def claim_job(job_id, expected, target):
+    with closing(get_conn()) as conn, conn:
+        changed = conn.execute("""UPDATE import_jobs SET status=?, resume_status=status,
+            updated_at=?, error='' WHERE id=? AND status=?""",
+            (target, datetime.now(timezone.utc).isoformat(), job_id, expected))
+        if changed.rowcount != 1:
+            raise JobConflict('Состояние задачи изменилось. Обновите список.')
+
+
+def retry_transient(job, message):
+    with closing(get_conn()) as conn, conn:
+        conn.execute("""UPDATE import_jobs SET attempts=attempts+1, error=?,
+            status=CASE WHEN attempts>=2 THEN 'error' ELSE ? END WHERE id=?""",
+            (message, job['status'], job['id']))
 
 
 def upsert_job(
@@ -138,12 +146,13 @@ def upsert_job(
     season_pack: bool = False,
     start_episode: int = 1,
     file_selection_required: bool = False,
+    initial_status: str | None = None,
 ):
     now = datetime.now(timezone.utc).isoformat()
-    initial_status = "waiting_files" if file_selection_required else "waiting"
+    initial_status = initial_status or ("waiting_files" if file_selection_required else "waiting")
 
     conn = get_conn()
-    conn.execute(
+    cur = conn.execute(
         """
         INSERT INTO import_jobs (
             torrent_hash,
@@ -169,26 +178,7 @@ def upsert_job(
             selected_file_ids_json
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', '', ?, 0, '')
-        ON CONFLICT(torrent_hash) DO UPDATE SET
-            media_type=excluded.media_type,
-            title=excluded.title,
-            plex_title=excluded.plex_title,
-            year=excluded.year,
-            season=excluded.season,
-            episode=excluded.episode,
-            episode_title=excluded.episode_title,
-            season_pack=excluded.season_pack,
-            start_episode=excluded.start_episode,
-            status=excluded.status,
-            error='',
-            updated_at=excluded.updated_at,
-            staging_path='',
-            mux_result_path='',
-            external_tracks_json='',
-            selected_tracks_json='',
-            file_selection_required=excluded.file_selection_required,
-            file_selection_done=0,
-            selected_file_ids_json=''
+        ON CONFLICT(torrent_hash) DO NOTHING
         """,
         (
             torrent_hash,
@@ -209,6 +199,9 @@ def upsert_job(
     )
     conn.commit()
     conn.close()
+    if not cur.rowcount:
+        raise JobConflict('Для этой раздачи уже есть задача')
+    return cur.lastrowid
 
 
 def list_jobs(status: str | None = None):
@@ -261,7 +254,7 @@ def get_waiting_jobs():
     rows = conn.execute(
         """
         SELECT * FROM import_jobs
-        WHERE status IN ('waiting', 'error')
+        WHERE status IN ('waiting', 'metadata', 'waiting_files', 'queued_media')
         ORDER BY created_at ASC
         """
     ).fetchall()
@@ -424,16 +417,14 @@ def set_file_selection_result(
 
 
 def delete_job(job_id: int):
-    conn = get_conn()
-    conn.execute(
-        "DELETE FROM import_jobs WHERE id = ?",
-        (job_id,),
-    )
-    conn.commit()
-    conn.close()
+    with closing(get_conn()) as conn, conn:
+        changed = conn.execute("""DELETE FROM import_jobs WHERE id=? AND status IN
+            ('waiting','waiting_files','needs_mux','mux_review','error','queued_space','queued_media','imported')""", (job_id,))
+        if not changed.rowcount:
+            raise JobConflict('Задача уже удалена или выполняется')
 
 
-def record_import_history(job: dict, details: dict | None = None) -> dict:
+def record_import_history(job: dict, details: dict | None = None, *, finish=False) -> dict:
     """Records an imported job into the persistent import_history table."""
     now = datetime.now(timezone.utc).isoformat()
     torrent_hash = job.get("torrent_hash") or ""
@@ -446,39 +437,41 @@ def record_import_history(job: dict, details: dict | None = None) -> dict:
     imported_at = job.get("imported_at") or now
     details_json = json.dumps(details or {}, ensure_ascii=False)
 
-    conn = get_conn()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO import_history (
-            torrent_hash,
-            media_type,
-            title,
-            plex_title,
-            year,
-            season,
-            episode,
-            imported_at,
-            details_json
+    with closing(get_conn()) as conn, conn:
+        if finish:
+            changed = conn.execute("DELETE FROM import_jobs WHERE id=? AND status='importing'", (job['id'],))
+            if not changed.rowcount:
+                raise JobConflict('Import no longer active')
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO import_history (
+                torrent_hash,
+                media_type,
+                title,
+                plex_title,
+                year,
+                season,
+                episode,
+                imported_at,
+                details_json, operation_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                torrent_hash,
+                media_type,
+                title,
+                plex_title,
+                year,
+                season,
+                episode,
+                imported_at,
+                details_json,
+                job["id"] if finish else None,
+            ),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            torrent_hash,
-            media_type,
-            title,
-            plex_title,
-            year,
-            season,
-            episode,
-            imported_at,
-            details_json,
-        ),
-    )
-    history_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-
+        history_id = cursor.lastrowid
     return {
         "id": history_id,
         "torrent_hash": torrent_hash,

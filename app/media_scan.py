@@ -54,6 +54,11 @@ def is_valid_media_file(path: Path) -> bool:
     return True
 
 
+def season_number(path):
+    match = re.search(r'(?i)\b(?:s|season\s*)(\d{1,2})(?:e|\b)', str(path))
+    return int(match[1]) if match else None
+
+
 def parse_episode_number_from_filename(path: Path):
     """
     Пытается достать номер серии из имени файла.
@@ -139,6 +144,8 @@ def collect_files(root_path: str | Path):
     subtitle_files = []
 
     for path in root.rglob("*"):
+        if path.relative_to(root).parts[0] == 'Result':
+            continue
         if not is_valid_media_file(path):
             continue
 

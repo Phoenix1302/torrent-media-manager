@@ -38,8 +38,8 @@ async def _execute_single_tmdb_search(query: str, media_type: str) -> list[dict]
             if response.status_code != 200:
                 return []
             data = response.json()
-    except Exception:
-        return []
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError("Сервис TMDB временно недоступен") from exc
 
     results = []
 
