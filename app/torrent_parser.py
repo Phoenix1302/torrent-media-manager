@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, BinaryIO, Union
+from typing import Any
 
 
 class BencodeError(Exception):

@@ -13,8 +13,6 @@ from typing import Any
 
 from database import update_mux_selection
 from media_scan import (
-    AUDIO_EXTENSIONS,
-    SUBTITLE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     build_episode_map,
     natural_sort_key,
@@ -192,6 +190,8 @@ def match_external_file(
     """
     video_episode = parse_episode_number_from_filename(video_file)
 
+    if selected_episode_map and video_episode is None:
+        return None
     if selected_episode_map and video_episode is not None:
         season = season_number(video_file)
         candidates = [path for path in selected_files
@@ -526,7 +526,14 @@ async def mux_release_async(
                           ('keep_internal_subtitle_ids', 'subtitle_tracks')]:
             if not set(selected_tracks.get(key) or []) <= {t['id'] for t in inspected[kind]}:
                 raise ValueError(f'Неизвестная дорожка: {video.name}')
-    result_dir = ensure_clean_result_dir(staging)
+    # Resolve the whole series before touching any previous result.
+    commands = []
+    for index, video_file in enumerate(video_files):
+        commands.append(_build_command_for_video(
+            staging, video_file, index, staging / 'Result' / names[index],
+            audio_group_data, subtitle_group_data, selected_tracks,
+        ))
+    result_dir = await asyncio.to_thread(ensure_clean_result_dir, staging)
     warnings = []
     items = []
 
@@ -541,15 +548,7 @@ async def mux_release_async(
                 current_file_name=video_file.name,
             )
 
-        cmd, matched_audio, matched_subtitles = _build_command_for_video(
-            staging=staging,
-            video_file=video_file,
-            index=index,
-            output_file=output_file,
-            audio_group_data=audio_group_data,
-            subtitle_group_data=subtitle_group_data,
-            selected_tracks=selected_tracks,
-        )
+        cmd, matched_audio, matched_subtitles = commands[index]
 
         total_bytes = video_file.stat().st_size + sum(
             track['path'].stat().st_size for track in matched_audio + matched_subtitles)

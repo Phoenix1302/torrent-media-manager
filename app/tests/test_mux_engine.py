@@ -11,7 +11,6 @@ from media_inspector import inspect_file_with_mkvmerge, scan_release_tracks
 from mux_builder import build_advanced_mkvmerge_cmd
 from muxer import (
     MuxProgressTracker,
-    get_mux_progress,
     parse_mkvmerge_progress,
     progress_tracker,
 )

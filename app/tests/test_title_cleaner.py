@@ -15,7 +15,6 @@ from title_cleaner import (
     classify_language,
     extract_title_candidates,
     recommend_media_type,
-    split_compound_title,
 )
 
 

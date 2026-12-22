@@ -108,6 +108,7 @@ def recover_interrupted_jobs():
             WHEN status='selecting' THEN 'waiting_files'
             WHEN status='muxing' THEN 'needs_mux'
             WHEN status='checking' THEN resume_status
+            WHEN status='staging' AND staging_path != '' THEN 'queued_media'
             WHEN status='staging' THEN 'waiting'
             WHEN status='importing' AND resume_status IN ('needs_mux','mux_review') THEN resume_status
             ELSE 'error' END,
@@ -419,9 +420,11 @@ def set_file_selection_result(
 def delete_job(job_id: int):
     with closing(get_conn()) as conn, conn:
         changed = conn.execute("""DELETE FROM import_jobs WHERE id=? AND status IN
-            ('waiting','waiting_files','needs_mux','mux_review','error','queued_space','queued_media','imported')""", (job_id,))
+            ('waiting','metadata','waiting_files','needs_mux','mux_review','error','queued_space','queued_media','imported')""", (job_id,))
         if not changed.rowcount:
-            raise JobConflict('Задача уже удалена или выполняется')
+            if not conn.execute('SELECT id FROM import_jobs WHERE id=?', (job_id,)).fetchone():
+                raise LookupError('Job not found')
+            raise JobConflict('Задача выполняется')
 
 
 def record_import_history(job: dict, details: dict | None = None, *, finish=False) -> dict:

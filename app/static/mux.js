@@ -1,5 +1,5 @@
 function updateMuxJobsList() {
-  const muxJobs = State.jobs.filter(j => 
+  const muxJobs = State.jobs.filter(j =>
     j.status === "needs_mux" || j.status === "mux_review" || j.status === "muxing"
   );
 
@@ -216,8 +216,8 @@ function renderMuxTracks(jobId) {
               <span class="track-main-name">${escapeHtml(g.name || "External Audio")} (${g.file_count || 1} ф.)</span>
             </div>
             <div style="display: flex; gap: 8px; margin-top: 6px; align-items: center; flex-wrap: wrap;">
-              <input type="text" style="max-width: 180px; margin: 0; padding: 6px 10px; font-size: 12px;" 
-                value="${escapeHtml(g.customName)}" placeholder="Имя дорожки" 
+              <input type="text" style="max-width: 180px; margin: 0; padding: 6px 10px; font-size: 12px;"
+                value="${escapeHtml(g.customName)}" placeholder="Имя дорожки"
                 oninput="updateTrackProp(${jobId}, 'externalAudio', ${i}, 'customName', this.value)">
               <select style="max-width: 140px; margin: 0; padding: 6px 10px; font-size: 12px;"
                 onchange="updateTrackProp(${jobId}, 'externalAudio', ${i}, 'language', this.value)">
@@ -229,7 +229,7 @@ function renderMuxTracks(jobId) {
                 <option value="fre" ${g.language === "fre" ? "selected" : ""}>Français (fre)</option>
                 <option value="und" ${g.language === "und" ? "selected" : ""}>Другой (und)</option>
               </select>
-              <input type="number" style="max-width: 100px; margin: 0; padding: 6px 10px; font-size: 12px;" 
+              <input type="number" style="max-width: 100px; margin: 0; padding: 6px 10px; font-size: 12px;"
                 value="${g.delayMs || 0}" placeholder="Delay ms" title="Задержка звука (--sync) в мс"
                 oninput="updateTrackProp(${jobId}, 'externalAudio', ${i}, 'delayMs', Number(this.value))">
               <span style="font-size: 11px; color: var(--muted);">ms</span>
@@ -262,8 +262,8 @@ function renderMuxTracks(jobId) {
               <span class="track-main-name">${escapeHtml(g.name || "External Subtitles")} (${g.file_count || 1} ф.)</span>
             </div>
             <div style="display: flex; gap: 8px; margin-top: 6px; align-items: center; flex-wrap: wrap;">
-              <input type="text" style="max-width: 180px; margin: 0; padding: 6px 10px; font-size: 12px;" 
-                value="${escapeHtml(g.customName)}" placeholder="Имя дорожки" 
+              <input type="text" style="max-width: 180px; margin: 0; padding: 6px 10px; font-size: 12px;"
+                value="${escapeHtml(g.customName)}" placeholder="Имя дорожки"
                 oninput="updateTrackProp(${jobId}, 'externalSubs', ${i}, 'customName', this.value)">
               <select style="max-width: 140px; margin: 0; padding: 6px 10px; font-size: 12px;"
                 onchange="updateTrackProp(${jobId}, 'externalSubs', ${i}, 'language', this.value)">
@@ -273,7 +273,7 @@ function renderMuxTracks(jobId) {
                 <option value="jpn" ${g.language === "jpn" ? "selected" : ""}>日本語 (jpn)</option>
                 <option value="und" ${g.language === "und" ? "selected" : ""}>Другой (und)</option>
               </select>
-              <input type="number" style="max-width: 100px; margin: 0; padding: 6px 10px; font-size: 12px;" 
+              <input type="number" style="max-width: 100px; margin: 0; padding: 6px 10px; font-size: 12px;"
                 value="${g.delayMs || 0}" placeholder="Delay ms" title="Смещение субтитров (--sync) в мс"
                 oninput="updateTrackProp(${jobId}, 'externalSubs', ${i}, 'delayMs', Number(this.value))">
               <span style="font-size: 11px; color: var(--muted);">ms</span>

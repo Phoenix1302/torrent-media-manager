@@ -95,9 +95,11 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
 def extract_info_hash_from_magnet(magnet: str) -> str:
-    if not magnet:
+    if not magnet or urlparse(magnet).scheme != "magnet":
         return ""
     for xt in parse_qs(urlparse(magnet).query).get('xt', []):
+        if not xt.lower().startswith('urn:btih:'):
+            continue
         token = xt.lower().removeprefix('urn:btih:')
         if re.fullmatch('[0-9a-f]{40}', token):
             return token
@@ -297,6 +299,8 @@ def parse_selected_tracks_json(value: str):
         }
 
     data = json.loads(value)
+    if not isinstance(data, dict):
+        raise ValueError('Ожидался объект с настройками дорожек')
 
     if "audio" not in data:
         data["audio"] = []
@@ -315,7 +319,7 @@ def parse_selected_file_ids(value: str):
         parsed = json.loads(value)
     except Exception:
         parsed = [
-            item.strip()
+            int(item.strip()) if item.strip().isdigit() else None
             for item in value.split(",")
             if item.strip()
         ]
@@ -323,15 +327,9 @@ def parse_selected_file_ids(value: str):
     if not isinstance(parsed, list):
         return []
 
-    result = []
-
-    for item in parsed:
-        try:
-            result.append(int(item))
-        except Exception:
-            pass
-
-    return result
+    if any(type(item) is not int or item < 0 for item in parsed):
+        return []
+    return sorted(set(parsed))
 
 
 def get_category_for_media_type(media_type: str):
@@ -610,14 +608,7 @@ def torrent_files(torrent_hash: str):
         }
 
     except Exception as exc:
-        return {
-            "status": "error",
-            "torrent_hash": torrent_hash,
-            "message": str(exc),
-            "files": [],
-            "count": 0,
-            "metadata_ready": False,
-        }
+        return failure(exc, 503)
 
 
 @app.delete("/api/torrents/{torrent_hash}")
@@ -625,6 +616,8 @@ def delete_qbit_torrent(
     torrent_hash: str,
     delete_files: bool = False,
 ):
+    if db.get_job_by_hash(torrent_hash):
+        return failure('Сначала завершите или удалите задачу импорта', 409)
     result = delete_torrent(
         torrent_hash=torrent_hash,
         delete_files=delete_files,
@@ -745,7 +738,10 @@ def create_job_for_existing_torrent(
 
 @app.delete("/api/jobs/{job_id}")
 def delete_import_job(job_id: int):
-    delete_job(job_id)
+    try:
+        delete_job(job_id)
+    except LookupError as exc:
+        return failure(exc, 404)
 
     return {
         "status": "ok",
@@ -830,6 +826,9 @@ async def cancel_mux(job_id: int):
         return failure('Нет активной склейки', 409)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
+    if task.cancelled():
+        # Cancellation before the coroutine's first instruction skips its finally block.
+        db.claim_job(job_id, 'muxing', 'needs_mux')
     return {'status': 'ok'}
 
 

@@ -7,7 +7,6 @@ Handles compound release titles separated by '/', '|', '—', extracts title can
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
 
 
 class CandidateList(list):

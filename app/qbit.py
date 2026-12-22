@@ -194,11 +194,10 @@ def list_torrents():
 
 
 def get_torrent_by_hash(torrent_hash: str):
-    items = list_torrents()
-
-    for item in items:
-        if item.get("hash") == torrent_hash:
-            return item
+    response = qbit_get('/api/v2/torrents/info', params={'hashes': torrent_hash})
+    for item in response.json():
+        if item.get('hash') == torrent_hash:
+            return normalize_torrent(item)
 
     return None
 

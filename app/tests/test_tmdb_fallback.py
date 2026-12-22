@@ -1,9 +1,7 @@
 """Unit tests for TMDB multi-candidate fallback search and /api/analyze integration."""
 
-import asyncio
 from pathlib import Path
 import sys
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from starlette.testclient import TestClient

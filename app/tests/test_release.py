@@ -129,3 +129,60 @@ def test_repeat_real_mux(tmp_path):
         assert len(result['items']) == 1
         output = muxer.inspect_file_with_mkvmerge(Path(result['items'][0]['output']))
         assert output['subtitle_tracks'][0]['forced_track']
+
+
+def test_queue_disk_unavailable_does_not_block_complete(tmp_path, monkeypatch):
+    src = tmp_path / 'film.mkv'
+    src.write_bytes(b'film')
+    waiting = db.upsert_job('a', 'movie', 'Wait', 'Wait', initial_status='queued_space')
+    db.upsert_job('b', 'movie', 'Complete', 'Complete', initial_status='queued_space')
+    monkeypatch.setattr(space_manager, 'DOWNLOAD_DISK_PATH', str(tmp_path / 'missing'))
+    monkeypatch.setattr(qbit, 'list_torrents', lambda: [
+        dict(hash='a', state='stoppedDL', progress_raw=0),
+        dict(hash='b', state='stoppedUP', progress_raw=1, content_path=str(src))])
+    watcher.run_auto_import_once()
+    assert db.get_job_by_id(waiting)['status'] == 'queued_space'
+    assert db.list_history()[0]['torrent_hash'] == 'b'
+
+
+def test_waiting_selection_is_not_claimed(monkeypatch):
+    jid = db.upsert_job('a', 'movie', 'Show', 'Show', file_selection_required=True)
+    monkeypatch.setattr(qbit, 'list_torrents', lambda: [dict(hash='a', state='pausedDL')])
+    watcher.run_auto_import_once()
+    assert db.get_job_by_id(jid)['resume_status'] == ''
+    db.claim_job(jid, 'waiting_files', 'selecting')
+    db.init_db()
+    assert db.get_job_by_id(jid)['status'] == 'waiting_files'
+
+
+def test_two_seasons(tmp_path):
+    for name in ['S01E01.mkv', 'S02E01.mkv']:
+        (tmp_path / name).write_bytes(b'film')
+    result = importer.preview_import_from_path(tmp_path, 'tv', {'title':'Show'}, season_pack=True)
+    assert [item['season'] for item in result['items']] == [1,2]
+
+
+def test_stage_retry_keeps_previous_attempt(tmp_path):
+    first = tmp_path / 'first.mkv'
+    first.write_bytes(b'first')
+    second = tmp_path / 'second.mkv'
+    second.write_bytes(b'second')
+    jid = db.upsert_job('a', 'tv', 'Show', 'Show')
+    job = db.get_job_by_id(jid)
+    one = watcher.prepare_stage(job, {'name':'Show'}, [(first, Path(first.name))])
+    two = watcher.prepare_stage(job, {'name':'Show'}, [(second, Path(second.name))])
+    assert one != two and (one / first.name).exists()
+    assert not (two / first.name).exists()
+
+
+def test_budget_per_cycle(tmp_path, monkeypatch):
+    for key in ('a','b'):
+        db.upsert_job(key, 'movie', key, key, initial_status='queued_space')
+    monkeypatch.setattr(watcher, 'get_available_download_bytes', lambda **kw: {'available':1000})
+    monkeypatch.setattr(qbit, 'list_torrents', lambda: [
+        dict(hash=k, state='pausedDL', amount_left=750, progress_raw=0) for k in ('a','b')])
+    started = []
+    monkeypatch.setattr(qbit, 'start_torrent', started.append)
+    watcher.run_auto_import_once()
+    assert started == ['a']
+    assert db.get_job_by_hash('b')['status'] == 'queued_space'

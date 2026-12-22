@@ -314,7 +314,7 @@ function renderTmdbResults(items) {
     return `
       <div class="poster-card" data-index="${idx}" onclick="selectTmdbCard(${idx})">
         <div class="poster-media">
-          ${item.poster_url 
+          ${item.poster_url
             ? `<img class="poster-img" src="${escapeHtml(item.poster_url)}" alt="${title}" loading="lazy">`
             : `<div class="poster-placeholder">${title}</div>`}
         </div>
@@ -396,8 +396,8 @@ async function handleAddTorrent(selective = false) {
     formData.append("season_pack", $("seasonPack").checked);
 
     await apiRequest(endpoint, { method: "POST", body: formData });
-    Toast.success(selective 
-      ? "Раздача добавлена. Дождитесь списка файлов." 
+    Toast.success(selective
+      ? "Раздача добавлена. Дождитесь списка файлов."
       : "Релиз успешно добавлен в qBittorrent и очередь автоимпорта!");
 
     resetAddForm();

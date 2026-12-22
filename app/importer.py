@@ -3,7 +3,7 @@ import re
 import shutil
 import tempfile
 from space_manager import reserve_media
-from media_scan import parse_episode_number_from_filename, VIDEO_EXTENSIONS, natural_sort_key
+from media_scan import season_number, parse_episode_number_from_filename, VIDEO_EXTENSIONS, natural_sort_key
 from pathlib import Path
 
 from config import (
@@ -13,7 +13,6 @@ from config import (
     ANIME_PATH,
     CARTOONS_PATH,
     IMPORT_MODE,
-    DELETE_SOURCE_AFTER_IMPORT,
     DIR_MODE,
     FILE_MODE,
     TARGET_UID,
@@ -285,31 +284,34 @@ def preview_series_or_anime_from_path(
 
     items = []
     used_episodes = set()
+    reserved = {(season_number(path.name) or season, parse_episode_number_from_filename(path))
+                for path in files}
     fallback_episode = start_episode
 
     for source in files:
         parsed_episode = parse_episode_number_from_filename(source)
 
+        current_season = (season_number(source.name) or season) if len(files) > 1 else season
         if len(files) == 1 and not season_pack:
             episode = episode if episode != 1 or not parsed_episode else parsed_episode
-        elif parsed_episode in used_episodes:
+        elif (current_season, parsed_episode) in used_episodes:
             raise ValueError(f'Повтор номера серии {parsed_episode}: {source}')
         elif parsed_episode is not None:
             episode = parsed_episode
         else:
-            while fallback_episode in used_episodes:
+            while (current_season, fallback_episode) in used_episodes | reserved:
                 fallback_episode += 1
 
             episode = fallback_episode
             fallback_episode += 1
 
-        used_episodes.add(episode)
+        used_episodes.add((current_season, episode))
 
         target = build_show_target(
             metadata=metadata,
             source_file=source,
             root_path=root_path,
-            season=season,
+            season=current_season,
             episode=episode,
             episode_title=episode_title if len(files) == 1 else "",
         )
@@ -318,7 +320,7 @@ def preview_series_or_anime_from_path(
             {
                 "source": str(source),
                 "target": str(target),
-                "season": season,
+                "season": current_season,
                 "episode": episode,
                 "parsed_episode": parsed_episode,
             }

@@ -16,7 +16,6 @@ from torrent_parser import (
     TorrentParseError,
     bdecode,
     bencode,
-    decode_text,
     parse_torrent_bytes,
     parse_torrent_file,
 )

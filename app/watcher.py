@@ -2,6 +2,7 @@ import logging
 import shutil
 from pathlib import Path
 from threading import Lock
+from tempfile import mkdtemp
 
 import requests
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -27,7 +28,7 @@ def is_torrent_complete(torrent):
     if not torrent:
         return False
     state = torrent.get('state', '').lower()
-    if state.startswith(('checking', 'moving', 'allocating', 'meta', 'error', 'missing')):
+    if state.startswith(('checking', 'moving', 'allocating', 'meta', 'error', 'missing', 'unknown', 'forcedmeta')):
         return False
     return float(torrent.get('progress_raw') or 0) >= 1 and not torrent.get('amount_left')
 
@@ -114,31 +115,42 @@ def prepare_stage(job, torrent, sources):
     required = sum(src.stat().st_size for src, _ in sources)
     with reserve_media(stage.parent, required):
         db.set_job_status_by_id(job['id'], 'staging')
-        stage.mkdir(parents=True, exist_ok=True)
-        for src, rel in sources:
-            target = stage / rel
-            target.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copy2(src, target)
+        # A retry must never merge files from two different attempts.
+        stage = Path(mkdtemp(prefix=stage.name + '_', dir=stage.parent))
+        try:
+            for src, rel in sources:
+                target = stage / rel
+                target.parent.mkdir(exist_ok=True, parents=True)
+                shutil.copy2(src, target)
+        except Exception:
+            cleanup_path(stage)
+            raise
     return stage
 
 
 def process_completed(job, torrent):
     jid = job['id']
-    stage = None
+    stage = Path(job['staging_path']) if job['status'] == 'queued_media' and job['staging_path'] else None
     series = job['media_type'] in ('tv', 'anime')
-    if job['file_selection_required']:
+    if stage and not stage.is_dir():
+        stage = None
+    if stage:
+        source = stage
+    elif job['file_selection_required']:
         sources = selected_sources(torrent, job['selected_file_ids'])
         if not sources:
             db.set_job_status_by_id(jid, 'waiting', 'Ожидание выбранных файлов')
             return
         stage = prepare_stage(job, torrent, sources)
         source = stage
+        db.set_mux_info(job['torrent_hash'], 'staging', str(stage))
     else:
         source = resolve_download_path(torrent)
     if series and source.is_dir() and scan_release(source)['has_external_tracks']:
         if not stage:
             sources = [(p, p.relative_to(source)) for p in source.rglob('*') if p.is_file()]
             stage = prepare_stage(job, torrent, sources)
+        db.set_mux_info(job['torrent_hash'], 'staging', str(stage))
         scan = scan_release_tracks(stage)
         db.set_mux_info(job['torrent_hash'], 'needs_mux', str(stage), '', scan, {}, '')
         return
@@ -159,8 +171,10 @@ def process_job(job, torrent, budget):
             db.set_job_status_by_id(jid, state)
             return
         qbit.ensure_stopped(key)
-        db.set_job_status_by_id(jid, 'waiting_files' if job['file_selection_required'] else 'queued_space')
-        return
+        if job['file_selection_required']:
+            db.set_job_status_by_id(jid, 'waiting_files')
+            return
+        state = 'queued_space'
     if job['file_selection_required'] and not (job['file_selection_done'] and job['selected_file_ids']):
         if state == 'waiting_files' and not torrent['state'].lower().startswith(('paused','stopped')):
             qbit.ensure_stopped(key)
@@ -170,6 +184,9 @@ def process_job(job, torrent, budget):
         process_completed(job, torrent)
         return
     if state == 'queued_space':
+        if budget[0] is None:
+            db.set_job_status_by_id(jid, state, 'Диск загрузок недоступен')
+            return
         required = get_job_required_download_bytes(job, torrent)
         if 0 < required <= budget[0]:
             budget[0] -= required
@@ -189,15 +206,25 @@ def run_auto_import_once():
         jobs = db.get_queued_space_jobs() + db.get_waiting_jobs()
         if not jobs:
             return
-        torrents = {item['hash']: item for item in qbit.list_torrents()}
-        budget = [0]
-        if any(job['status'] == 'queued_space' for job in jobs):
-            budget[0] = get_available_download_bytes(torrents=torrents.values())['available']
+        try:
+            torrents = {item['hash']: item for item in qbit.list_torrents()}
+        except (requests.RequestException, RuntimeError):
+            log.exception('qBittorrent unavailable, preserving queue')
+            return
+        budget = [None]
+        if any(job['status'] in ('queued_space','metadata') for job in jobs):
+            try:
+                budget[0] = get_available_download_bytes(torrents=torrents.values())['available']
+            except OSError:
+                log.exception('Download disk unavailable')
         for job in jobs:
             jid = job['id']
+            torrent = torrents.get(job['torrent_hash'])
+            if job['status'] == 'waiting_files' and torrent and torrent['state'].lower().startswith(('paused', 'stopped')):
+                continue
             try:
                 db.claim_job(jid, job['status'], 'checking')
-                process_job(job, torrents.get(job['torrent_hash']), budget)
+                process_job(job, torrent, budget)
             except db.JobConflict:
                 continue
             except MediaSpaceError as exc:
