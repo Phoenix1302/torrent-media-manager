@@ -130,7 +130,7 @@ def ready():
         checks["error"] = str(exc)
     ok = (
         "error" not in checks
-        and checks.get("schema") == 1
+        and checks.get("schema") == 4
         and checks["disk"]["status"] == "ok"
         and "error" not in checks["disk"]["downloads"]
     )

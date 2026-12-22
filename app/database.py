@@ -30,7 +30,7 @@ def add_column_if_missing(conn, table_name: str, column_name: str, column_sql: s
 
 def init_db():
     conn = get_conn()
-    if conn.execute('PRAGMA user_version').fetchone()[0] > 1:
+    if conn.execute('PRAGMA user_version').fetchone()[0] > 4:
         conn.close()
         raise RuntimeError('Unsupported database version')
     conn.execute('BEGIN IMMEDIATE')
@@ -110,7 +110,27 @@ def init_db():
     add_column_if_missing(conn, 'import_files', 'source_inode', 'source_inode TEXT')
     conn.execute("""CREATE TABLE IF NOT EXISTS cleanup_queue (
         job_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, retry_at INTEGER DEFAULT 0, error TEXT DEFAULT '')""")
-    conn.execute('PRAGMA user_version=1')
+    add_column_if_missing(conn, 'import_jobs', 'media_format', "media_format TEXT DEFAULT ''")
+    add_column_if_missing(conn, 'import_jobs', 'auto_recognize', 'auto_recognize INTEGER DEFAULT 0')
+    conn.execute("""UPDATE import_jobs SET media_format = CASE WHEN media_type IN ('tv','anime')
+                    THEN 'tv' ELSE 'movie' END WHERE media_format=''""")
+    for field in ('year_source','season_year','edition_year','tmdb_type'):
+        add_column_if_missing(conn, 'import_jobs', field, f"{field} TEXT DEFAULT ''")
+    add_column_if_missing(conn, 'import_jobs', 'tmdb_id', 'tmdb_id INTEGER DEFAULT 0')
+    conn.execute("UPDATE import_jobs SET year_source='legacy' WHERE year!='' AND year_source=''")
+    for field in ('number_locks', 'start_attempts', 'start_after'):
+        add_column_if_missing(conn, 'import_jobs', field, f'{field} INTEGER DEFAULT 0')
+    conn.execute('''CREATE TABLE IF NOT EXISTS pending_add (
+        job_id INTEGER PRIMARY KEY, category TEXT, magnet TEXT, filename TEXT, payload BLOB)''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS stage_files (
+        job_id INTEGER, path TEXT, identity TEXT, PRIMARY KEY(job_id,path))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS mux_outputs (
+        job_id INTEGER PRIMARY KEY, directory TEXT, manifest TEXT)''')
+    add_column_if_missing(conn, 'import_files', 'published', 'published TEXT')
+    for table in ('import_plans','import_files','stage_files','mux_outputs'):
+        conn.execute(f'''DELETE FROM {table} WHERE job_id NOT IN (SELECT id FROM import_jobs)
+                         AND job_id NOT IN (SELECT job_id FROM cleanup_queue)''')
+    conn.execute('PRAGMA user_version=4')
     conn.commit()
     conn.close()
 
@@ -125,6 +145,8 @@ def recover_interrupted_jobs():
     # One service instance owns the database. Never restart an unknown import as a download.
     with closing(get_conn()) as conn, conn:
         conn.execute("""UPDATE import_jobs SET status = CASE
+            WHEN status='adding' AND id IN (SELECT job_id FROM pending_add) THEN 'error'
+            WHEN status='copying_stage' THEN 'error'
             WHEN status='importing' AND id IN (SELECT job_id FROM import_plans) THEN 'resume_import'
             WHEN status='starting' THEN 'queued_space'
             WHEN status='adding' AND resume_status IN ('metadata','waiting_files','queued_space') THEN resume_status
@@ -137,7 +159,9 @@ def recover_interrupted_jobs():
             WHEN status='importing' AND resume_status IN ('needs_mux','mux_review') THEN resume_status
             ELSE 'error' END,
             error='Interrupted operation: check source and destination before retry'
-            WHERE status IN ('checking','selecting','muxing','staging','importing','starting','adding')""")
+            WHERE status IN ('checking','selecting','muxing','staging','copying_stage','importing','starting','adding')""")
+        conn.execute("""UPDATE import_jobs SET error='Копирование прервано. Проверьте рабочий каталог: ' || staging_path
+                     WHERE status='error' AND resume_status='copying_stage'""")
         conn.execute("""UPDATE import_jobs SET status='waiting_files'
             WHERE file_selection_required=1 AND file_selection_done=0
             AND status IN ('waiting','queued_space')""")
@@ -151,6 +175,53 @@ CLAIMS = {
     'needs_mux': {'muxing'},
     'mux_review': {'muxing'},
 }
+
+
+def confirmed_year(tmdb_id, layout):
+    if not tmdb_id or not Path(DB_PATH).is_file():
+        return ''
+    with closing(get_conn()) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='import_history'").fetchone():
+            return ''
+        row = conn.execute("""SELECT year FROM import_history WHERE year != '' AND json_valid(details_json)
+            AND json_extract(details_json,'$.tmdb_id')=? AND json_extract(details_json,'$.tmdb_type')=?
+            AND json_extract(details_json,'$.year_source') IN ('manual','tmdb') ORDER BY id DESC LIMIT 1""",
+            (tmdb_id, layout)).fetchone()
+        from services.years import valid_year
+        return row[0] if row and valid_year(row[0]) else ''
+
+
+def finish_metadata(job, state, recognition):
+    """Commit the inferred layout with the transition, never over a manual job."""
+    info = recognition['season_info']
+    mismatch = bool(job['tmdb_id'] and job['tmdb_type'] != recognition['media_format'])
+    if mismatch:
+        recognition['conflict'] = True
+    if job['number_locks']:
+        info = dict(info, season_pack=job['season_pack'])
+        for bit, field in ((1, 'season'), (2, 'episode'), (4, 'start_episode')):
+            if job['number_locks'] & bit:
+                info[field] = job[field]
+    locked = job['year_source'] in ('manual', 'tmdb', 'history', 'legacy', 'query')
+    year = job['year'] if locked else recognition['year'] or job['year']
+    source = job['year_source'] if locked else recognition['year_source'] or job['year_source']
+    if not locked and recognition['season_year'] and not recognition['year']:
+        year, source = '', ''
+    if mismatch and job['year_source'] in ('tmdb', 'history'):
+        year, source = recognition['year'], recognition['year_source']
+    with closing(get_conn()) as conn, conn:
+        changed = conn.execute("""UPDATE import_jobs SET status=?, media_type=?, media_format=?,
+            season=coalesce(?,season),episode=coalesce(?,episode),start_episode=coalesce(?,start_episode),
+            season_pack=?, review_required=max(review_required,?), auto_recognize=0, error='',
+            year=?, year_source=?, season_year=?, edition_year=?, tmdb_id=?, tmdb_type=?
+            WHERE id=? AND auto_recognize=1 AND status='checking'""",
+            (state, recognition['media_type'], recognition['media_format'], info['season'],
+             info['episode'], info['start_episode'], info['season_pack'], recognition['conflict'], year, source,
+             recognition['season_year'] if mismatch else recognition['season_year'] or job['season_year'],
+             recognition['edition_year'] or job['edition_year'], 0 if mismatch else job['tmdb_id'],
+             '' if mismatch else job['tmdb_type'], job['id']))
+        if not changed.rowcount:
+            raise JobConflict('Состояние задачи изменилось')
 
 
 def reserve_start(jid, size):
@@ -198,7 +269,18 @@ def upsert_job(
     initial_status: str | None = None,
     review_required: bool = False,
     resume_status: str = '',
+    media_format: str = '',
+    auto_recognize: bool = False,
+    year_source: str = '',
+    season_year: str = '',
+    edition_year: str = '',
+    tmdb_id: int = 0,
+    tmdb_type: str = '',
+    number_locks: int = 0,
+    pending_add=None,
 ):
+    from services.categories import media_format as resolve_format
+
     now = datetime.now(timezone.utc).isoformat()
     initial_status = initial_status or ("waiting_files" if file_selection_required else "waiting")
 
@@ -226,9 +308,10 @@ def upsert_job(
             selected_tracks_json,
             file_selection_required,
             file_selection_done,
-            selected_file_ids_json, review_required, resume_status
+            selected_file_ids_json, review_required, resume_status, media_format, auto_recognize,
+            year_source, season_year, edition_year, tmdb_id, tmdb_type, number_locks
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', '', ?, 0, '', ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', '', ?, 0, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(torrent_hash) DO NOTHING
         """,
         (
@@ -246,10 +329,16 @@ def upsert_job(
             now,
             now,
             1 if file_selection_required else 0, review_required, resume_status,
+            resolve_format(media_type, media_format), auto_recognize,
+            year_source or ('manual' if year else ''), season_year, edition_year, tmdb_id, tmdb_type, number_locks,
         ),
     )
-    conn.commit()
-    conn.close()
+    try:
+        if cur.rowcount and pending_add:
+            conn.execute('INSERT INTO pending_add VALUES (?,?,?,?,?)', (cur.lastrowid, *pending_add))
+        conn.commit()
+    finally:
+        conn.close()
     if not cur.rowcount:
         raise JobConflict('Для этой раздачи уже есть задача')
     return cur.lastrowid
@@ -479,6 +568,11 @@ def set_file_selection_result(
     conn.close()
 
 
+def forget_journals(conn, job_id):
+    for table in ('import_files', 'import_plans', 'stage_files', 'mux_outputs', 'pending_add'):
+        conn.execute(f'DELETE FROM {table} WHERE job_id=?', (job_id,))
+
+
 def delete_job(job_id: int):
     with closing(get_conn()) as conn, conn:
         changed = conn.execute("""DELETE FROM import_jobs WHERE id=? AND status IN
@@ -487,8 +581,7 @@ def delete_job(job_id: int):
             if not conn.execute('SELECT id FROM import_jobs WHERE id=?', (job_id,)).fetchone():
                 raise LookupError('Job not found')
             raise JobConflict('Задача выполняется')
-        conn.execute('DELETE FROM import_files WHERE job_id=?', (job_id,))
-        conn.execute('DELETE FROM import_plans WHERE job_id=?', (job_id,))
+        forget_journals(conn, job_id)
 
 
 def record_import_history(job: dict, details: dict | None = None, *, finish=False, cleanup=None) -> dict:
@@ -514,6 +607,8 @@ def record_import_history(job: dict, details: dict | None = None, *, finish=Fals
             if cleanup:
                 conn.execute('INSERT INTO cleanup_queue(job_id,payload) VALUES(?,?)',
                              (job['id'],json.dumps(cleanup)))
+            else:
+                forget_journals(conn, job['id'])
         cursor = conn.cursor()
         cursor.execute(
             """

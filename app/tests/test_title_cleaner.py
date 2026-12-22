@@ -65,8 +65,9 @@ class TestTitleCleaner(unittest.TestCase):
         self.assertEqual(cands_dash.russian, "Чернобыль")
         self.assertEqual(cands_dash.english, "Chernobyl")
 
-        rec_dash = recommend_media_type(raw_dash, cands_dash)
-        self.assertEqual(rec_dash.category, "serials")
+        # The dubbing group alone cannot decide the format of an ambiguous title.
+        self.assertEqual(recommend_media_type(raw_dash).category, recommend_media_type(raw_dash.split(' [')[0]).category)
+        self.assertEqual(recommend_media_type(raw_dash + ' S01').category, 'serials')
 
     def test_tag_cleaning(self):
         # Cleaning TV tags, episode counts, seasons, groups, codecs

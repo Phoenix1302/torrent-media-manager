@@ -43,6 +43,11 @@ def is_sample_file(path: Path) -> bool:
     return "sample" in path.name.lower()
 
 
+def is_extra(path):
+    return bool(re.search(r'(?i)\b(?:sample|trailers?|extras?|bonus|трейлеры?|сэмпл|бонусы?)\b',
+                          str(path).replace('_', ' ')))
+
+
 def is_valid_media_file(path: Path) -> bool:
     if not path.is_file():
         return False
@@ -55,14 +60,15 @@ def is_valid_media_file(path: Path) -> bool:
 
 def season_number(path):
     for part in reversed(Path(path).parts):
-        match = re.search(r'(?i)\b(?:s|season\s*|сезон\s*:?\s*)(\d{1,2})(?:e|\b)', part)
-        match = match or re.search(r'(?i)\b(\d{1,2})(?:x\d{1,3}\b|\s*сезон\b)', part)
+        part = part.replace('_', ' ').replace('.', ' ')
+        match = re.search(r'(?i)\b(?:s|(?:season|сезон)\s*:?\s*)(\d{1,2})(?:e(?=\d)|\b)', part)
+        match = match or re.search(r'(?i)\b(\d{1,2})(?:x\d{1,4}\b|\s*сезон\b)', part)
         if match:
             return int(match[1])
     return None
 
 
-def parse_episode_number_from_filename(path: Path):
+def parse_episode_number_from_filename(path: Path, *, allow_numeric=True):
     """
     Пытается достать номер серии из имени файла.
 
@@ -78,27 +84,21 @@ def parse_episode_number_from_filename(path: Path):
     - 03 - title.ass
     """
     stem = path.stem
-    text = stem.lower()
+    text = stem.lower().replace('_', ' ').replace('.', ' ')
 
     patterns = [
-        r"\bs\d{1,2}\s*e(?P<ep>\d{1,3})\b",
-        r"\b\d{1,2}x(?P<ep>\d{1,3})\b",
-        r"\be(?P<ep>\d{1,3})\b",
-        r"\bep\s*(?P<ep>\d{1,3})\b",
-        r"\bepisode\s*(?P<ep>\d{1,3})\b",
-        r"\bсерия\s*(?P<ep>\d{1,3})\b",
-        r"^\s*(?P<ep>\d{1,3})(?:\s|\.|-|_)",
-        r"^\s*(?P<ep>\d{1,3})$",
+        r"\bs\d{1,2}\s*e(?P<ep>\d{1,4})\b",
+        r"\b\d{1,2}x(?P<ep>\d{1,4})\b",
+        r"\b(?:episode|ep|e|серия)\s*:?\s*(?P<ep>\d{1,4})\b",
+        r"\b(?P<ep>\d{1,4})\s*серия\b",
     ]
+    if allow_numeric:
+        patterns.append(r"^\s*(?P<ep>\d{1,3})(?:\s|-|$)")
 
     for pattern in patterns:
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
-            episode = int(match.group("ep"))
-
-            # Защита от 1080p, 2160p и других случайных чисел.
-            if 1 <= episode <= 300:
-                return episode
+            return int(match.group('ep'))
 
     return None
 
@@ -147,7 +147,7 @@ def collect_files(root_path: str | Path):
     subtitle_files = []
 
     for path in root.rglob("*"):
-        if path.relative_to(root).parts[0] == 'Result':
+        if path.relative_to(root).parts[0] == 'Result' or is_extra(path.relative_to(root)):
             continue
         if not is_valid_media_file(path):
             continue

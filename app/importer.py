@@ -5,6 +5,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
+from services.years import plex_title
 
 from config import (
     ANIME_PATH,
@@ -19,6 +20,7 @@ from config import (
     WATCH_PATH,
 )
 from media_scan import (
+    is_extra,
     VIDEO_EXTENSIONS,
     natural_sort_key,
     parse_episode_number_from_filename,
@@ -130,9 +132,7 @@ def find_video_files(folder: str | Path):
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             continue
 
-        lower_name = path.name.lower()
-
-        if "sample" in lower_name:
+        if is_extra(path.relative_to(folder_path)):
             continue
 
         if path.relative_to(folder_path).parts[0] == 'Result':
@@ -159,7 +159,7 @@ def build_movie_target(metadata: dict, source_file: Path, root_path: str):
     year = safe_name(str(metadata["year"])) if metadata.get("year") else ""
 
     if year:
-        file_name = f"{title} ({year}){source_file.suffix}"
+        file_name = f"{plex_title(title, year)} ({year}){source_file.suffix}"
     else:
         file_name = f"{title}{source_file.suffix}"
 
@@ -177,7 +177,7 @@ def build_show_target(
     title = safe_name(metadata["title"])
     year = safe_name(str(metadata["year"])) if metadata.get("year") else ""
 
-    show_folder = f"{title} ({year})" if year else title
+    show_folder = f"{plex_title(title, year)} ({year})" if year else title
     season_folder = f"Season {season:02d}"
 
     if episode_title:
@@ -245,6 +245,10 @@ def import_file(source: Path, target: Path, import_mode_override: str | None = N
     return dict(result, status='imported', method='copy' if mode == 'copy' else 'copy_fallback')
 
 
+def library_root(media_type):
+    return {'movie': MOVIES_PATH, 'tv': TV_PATH, 'anime': ANIME_PATH, 'cartoon': CARTOONS_PATH}[media_type]
+
+
 def preview_movie_or_cartoon_from_path(source_path: str | Path, media_type: str, metadata: dict):
     source_root = Path(source_path)
     source = find_largest_video_file(source_root)
@@ -252,12 +256,7 @@ def preview_movie_or_cartoon_from_path(source_path: str | Path, media_type: str,
     if source is None:
         raise RuntimeError(f"Video file not found in {source_root}")
 
-    if media_type == "movie":
-        target = build_movie_target(metadata, source, MOVIES_PATH)
-    elif media_type == "cartoon":
-        target = build_movie_target(metadata, source, CARTOONS_PATH)
-    else:
-        raise RuntimeError(f"Invalid movie/cartoon media_type: {media_type}")
+    target = build_movie_target(metadata, source, library_root(media_type))
 
     return {
         "status": "ok",
@@ -285,11 +284,14 @@ def preview_series_or_anime_from_path(
     if not files:
         raise RuntimeError(f"Video files not found in {source_root}")
 
-    root_path = TV_PATH if media_type == "tv" else ANIME_PATH
+    root_path = library_root(media_type)
 
     items = []
     used_episodes = set()
+    locks = metadata.get('number_locks', 0)
     def assigned_season(path):
+        if locks & 1:
+            return season
         relative = path.relative_to(source_root) if source_root.is_dir() else path.name
         detected = season_number(relative)
         return season if detected is None or (len(files) == 1 and not season_pack and season != 1) else detected
@@ -302,8 +304,12 @@ def preview_series_or_anime_from_path(
         parsed_episode = parse_episode_number_from_filename(source)
 
         current_season = assigned_season(source)
-        if len(files) == 1 and not season_pack:
-            episode = episode if episode != 1 or not parsed_episode else parsed_episode
+        if locks & 4 and (season_pack or len(files) > 1):
+            episode = fallback_episode
+            fallback_episode += 1
+        elif len(files) == 1 and not season_pack:
+            if not locks & 2 and episode == 1 and parsed_episode is not None:
+                episode = parsed_episode
         elif parsed_episode is not None:
             episode = parsed_episode
         else:
@@ -313,6 +319,8 @@ def preview_series_or_anime_from_path(
             episode = fallback_episode
             fallback_episode += 1
 
+        if not 0 <= episode <= 9999:
+            raise ValueError('Недопустимый номер серии')
         used_episodes.add((current_season, episode))
 
         target = build_show_target(
@@ -356,20 +364,22 @@ def preview_import_from_path(
     season_pack: bool = False,
     start_episode: int = 1,
 ):
-    if media_type in {"movie", "cartoon"}:
+    from services.categories import media_format
+    layout = media_format(media_type, metadata.get('media_format'))
+    if layout == 'movie' and media_type in {'anime','movie','cartoon'}:
         return preview_movie_or_cartoon_from_path(
             source_path=source_path,
             media_type=media_type,
             metadata=metadata,
         )
 
-    if media_type in {"tv", "anime"}:
+    if layout == 'tv' and media_type in {'tv','anime','cartoon'}:
         return preview_series_or_anime_from_path(
             source_path=source_path,
             media_type=media_type,
             metadata=metadata,
             season=season,
-            start_episode=start_episode or episode or 1,
+            start_episode=start_episode if start_episode is not None else episode,
             episode=episode, episode_title=episode_title, season_pack=season_pack,
         )
 

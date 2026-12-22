@@ -32,6 +32,14 @@ def normalize_media_type(media_type: str, fallback="movie") -> str:
     return category_to_type.get(cleaned, fallback)
 
 
+def media_format(library: str, requested: str = '') -> str:
+    if library in ('movie', 'tv'):
+        return library
+    if requested in ('movie', 'tv'):
+        return requested
+    return 'tv' if library == 'anime' else 'movie'
+
+
 def get_category_for_media_type(media_type: str):
     category_map = {
         "movie": "films",

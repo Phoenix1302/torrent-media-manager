@@ -1,10 +1,10 @@
 import asyncio
+from services import staging as stage_files
 import json
 import logging
 import re
 import config
 import uuid
-import shutil
 import subprocess
 import threading
 from collections import deque
@@ -513,10 +513,11 @@ def _build_command_for_video(
 
 async def mux_release_async(staging_path, selected_tracks, job_id=None, tracker=None):
     folder = Path(staging_path) / 'Result' / uuid.uuid4().hex
+    created = {}
     try:
-        return await _mux_attempt(folder, staging_path, selected_tracks, job_id, tracker)
+        return await _mux_attempt(folder, staging_path, selected_tracks, job_id, tracker, created)
     except BaseException:
-        await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)
+        await asyncio.to_thread(stage_files.discard_attempt, folder, created)
         raise
 
 
@@ -526,6 +527,7 @@ async def _mux_attempt(
     selected_tracks: dict,
     job_id: int | None = None,
     tracker: MuxProgressTracker | None = None,
+    created=None,
 ) -> dict[str, Any]:
     """
     Asynchronously executes mkvmerge for all video files in staging_path with real-time progress.
@@ -599,8 +601,14 @@ async def _mux_attempt(
 
         total_bytes = video_file.stat().st_size + sum(
             track['path'].stat().st_size for track in matched_audio + matched_subtitles)
+        if output_file.exists():
+            raise FileExistsError(output_file)
         with reserve_media(result_dir, int(total_bytes * 1.05)):
-            res = await run_cmd_async_with_progress(cmd, job_id=job_id, tracker=tracker)
+            try:
+                res = await run_cmd_async_with_progress(cmd, job_id=job_id, tracker=tracker)
+            finally:
+                if created is not None and output_file.is_file():
+                    created[output_file] = stage_files.identity(output_file)
         if res['returncode'] == 1:
             warnings.append(res['stderr'] or res['stdout'])
         if res["returncode"] not in (0, 1) or not output_file.is_file():
@@ -618,9 +626,12 @@ async def _mux_attempt(
 
         checked = await asyncio.to_thread(inspect_file_with_mkvmerge, output_file)
         verify_tracks(originals[index], checked, selected_tracks, matched_audio, matched_subtitles)
+        if job_id is not None and tracker is progress_tracker:
+            await asyncio.to_thread(stage_files.register, job_id, output_file)
         items.append(
             {
                 "video": str(video_file),
+                "identity": stage_files.identity(output_file),
                 "output": str(output_file),
                 "audio": [
                     {
@@ -652,7 +663,12 @@ async def _mux_attempt(
     }
 
     summary_path = result_dir / "mux_summary.json"
-    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    with summary_path.open('x', encoding='utf-8') as report:
+        json.dump(summary, report, ensure_ascii=False, indent=2)
+    if created is not None:
+        created[summary_path] = stage_files.identity(summary_path)
+    if job_id is not None and tracker is progress_tracker:
+        await asyncio.to_thread(stage_files.register, job_id, summary_path)
 
     return summary
 
@@ -701,28 +717,21 @@ async def run_mux_job_async(
         async with _slots:
             mux_result = await mux_release_async(staging_path, selected_tracks, job_id, progress_tracker)
 
-        await asyncio.to_thread(
-            update_mux_selection,
-            job_id=job_id,
-            status="mux_review",
-            mux_result_path=mux_result.get("result_dir", ""),
-            selected_tracks=selected_tracks,
-            error="; ".join(mux_result["warnings"])[:2000],
-        )
+        await asyncio.to_thread(stage_files.commit_mux, job_id, mux_result)
 
         progress_tracker.complete_job(job_id)
         return mux_result
 
     except (Exception, asyncio.CancelledError) as exc:
         logger.exception("Background mux job %s failed: %s", job_id, exc)
-        await asyncio.to_thread(
-            update_mux_selection,
-            job_id=job_id,
-            status="mux_review" if previous_result else "needs_mux",
-            mux_result_path=previous_result,
-            selected_tracks=selected_tracks,
-            error=str(exc) or "Склейка отменена",
-        )
+        from database import get_job_by_id
+        previous = await asyncio.to_thread(get_job_by_id, job_id)
+        if previous and previous['status'] == 'muxing':
+            await asyncio.to_thread(
+                update_mux_selection, job_id=job_id, status='mux_review' if previous_result else 'needs_mux',
+                mux_result_path=previous_result, selected_tracks=previous['selected_tracks'] if previous_result else selected_tracks,
+                error=str(exc) or 'Склейка отменена',
+            )
         progress_tracker.fail_job(job_id, str(exc))
         return {"status": "error"}
     finally:

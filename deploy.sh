@@ -31,11 +31,20 @@ check() {
   echo "Version $version: OK"
 }
 
+ready() {
+  case "$1" in
+    1.0.*|1.1.*|1.2.0|1.2.1) return 0 ;;
+  esac
+  local response
+  response=$(curl -fsS --max-time 10 http://127.0.0.1:8000/api/health/ready) || return 1
+  python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status")!="ok")' <<< "$response"
+}
+
 verify() {
   local expected=$1
   for attempt in {1..20}; do
     if ctl is-active --quiet "$name" && curl -fsS --max-time 3 http://127.0.0.1:8000/api/health |
-      python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d.get("status")!="ok" or d.get("version")!=sys.argv[1])' "$expected"; then
+      python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(d.get("status")!="ok" or d.get("version")!=sys.argv[1])' "$expected" && ready "$expected"; then
       echo "Running $expected"
       return 0
     fi
@@ -99,6 +108,15 @@ esac
 mkdir -p "$base" "$backups"
 exec 9>"$base/.deploy.lock"
 flock -n 9 || die 'Deployment already running'
+if [[ $command == install || $command == rollback ]]; then
+  command -v findmnt >/dev/null || die 'findmnt missing'
+  for dir in /mnt/dlc_data/torrents /mnt/main_data/Media; do
+    [[ -d $dir && -r $dir && -x $dir ]] || die "Storage unavailable: $dir"
+    mount=$(findmnt -rn -T "$dir" -o TARGET) || die "Cannot check mount: $dir"
+    [[ $mount == "$dir" || $mount == "${dir%/*}" ]] || die "Storage not mounted: $dir"
+    stat -f "$dir" >/dev/null || die "Storage offline: $dir"
+  done
+fi
 if [[ $command == rollback ]]; then
   restore "${2:-$(cat "$backups/latest")}"
   exit
@@ -119,9 +137,6 @@ fi
 if [[ $command == install ]]; then
   check
   for tool in podman python3 curl systemctl; do command -v "$tool" >/dev/null || die "$tool missing"; done
-  for dir in /mnt/dlc_data/torrents /mnt/main_data/Media; do
-    [[ -d $dir ]] || die "Storage unavailable: $dir"
-  done
   if [[ ! -f $base/.env ]]; then
     [[ -f .env ]] || die "Create $base/.env from .env.example and configure qBittorrent first"
     cp .env "$base/.env"

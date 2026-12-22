@@ -1,15 +1,18 @@
 import asyncio
 import base64
 import re
-from pathlib import Path
 from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, Request, UploadFile
-from guessit import guessit
 
 import config
+from contextlib import closing
+import database as db
+from services.years import job_dates, valid_year
 import watcher
-from media_scan import season_number, parse_episode_number_from_filename
+from services.recognition import recognize, episode_info
+from services.categories import media_format as resolve_format
+from qbit import list_torrent_files_no_pause
 from api.common import failure
 from database import (
     set_job_status_by_id,
@@ -21,12 +24,8 @@ from qbit import (
     get_torrent_by_hash,
 )
 from services.categories import get_category_for_media_type, normalize_media_type
-from title_cleaner import (
-    clean_release_title,
-    extract_title_candidates,
-    recommend_media_type,
-)
-from tmdb import search_tmdb
+from title_cleaner import clean_release_title
+from tmdb import search_tmdb, ranked_search
 from torrent_parser import parse_torrent_bytes
 
 router = APIRouter()
@@ -66,116 +65,26 @@ def extract_name_from_magnet(magnet: str) -> str:
     except Exception:
         pass
 
-    return magnet.strip()
+    return ''
 
 
 def parse_season_episode(raw_name: str) -> dict:
-    text = raw_name.strip()
-    low = text.lower()
-
-    result = {
-        "season": None,
-        "episode": None,
-        "start_episode": None,
-        "end_episode": None,
-        "season_pack": False,
-    }
-
-    match = re.search(
-        r"\bS(?P<season>\d{1,2})\s*E(?P<episode>\d{1,3})(?:\s*[-–]\s*(?:E)?(?P<end_episode>\d{1,3}))?",
-        text,
-        re.IGNORECASE,
-    )
-    if match:
-        season = int(match.group("season"))
-        episode = int(match.group("episode"))
-        end_episode = match.group("end_episode")
-
-        result["season"] = season
-        result["episode"] = episode
-        result["start_episode"] = episode
-
-        if end_episode:
-            result["end_episode"] = int(end_episode)
-            result["season_pack"] = True
-
-        return result
-
-    result["season"] = season_number(text)
-    result["episode"] = parse_episode_number_from_filename(Path(text + ".mkv"))
-    if result["season"] is not None:
-        result["season_pack"] = result["episode"] is None
-        result["start_episode"] = result["episode"] or 1
-
-    match = re.search(
-        r"(?:серии|серия|episodes?)\s*:?\s*(?P<start>\d{1,3})\s*[-–]\s*(?P<end>\d{1,3})",
-        low,
-        re.IGNORECASE,
-    )
-    if match:
-        result["episode"] = int(match.group("start"))
-        result["start_episode"] = int(match.group("start"))
-        result["end_episode"] = int(match.group("end"))
-        result["season_pack"] = True
-
-    match = re.search(
-        r"\b(?P<start>\d{1,3})\s*[-–]\s*(?P<end>\d{1,3})\s*(?:серии|серия|episodes?)\b",
-        low,
-        re.IGNORECASE,
-    )
-    if match:
-        result["episode"] = int(match.group("start"))
-        result["start_episode"] = int(match.group("start"))
-        result["end_episode"] = int(match.group("end"))
-        result["season_pack"] = True
-
-    return result
+    return episode_info(raw_name)
 
 
 def get_tmdb_query(raw_name: str, manual_query: str = "") -> str:
-    if manual_query.strip():
-        return manual_query.strip()
-
-    cleaned = clean_release_title(raw_name)
-
-    try:
-        parsed = guessit(raw_name)
-        guessed = parsed.get("title")
-
-        if guessed:
-            guessed_str = str(guessed).strip()
-
-            bad_fragments = [
-                "боевик",
-                "комедия",
-                "драма",
-                "приключения",
-                "ужасы",
-                "триллер",
-                "сша",
-                "великобритания",
-                "франция",
-                "германия",
-            ]
-
-            if len(guessed_str) >= 3 and not any(x in guessed_str.lower() for x in bad_fragments):
-                if cleaned and len(cleaned) >= 3:
-                    return cleaned
-
-                return guessed_str
-    except Exception:
-        pass
-
-    return cleaned
+    return manual_query.strip() or clean_release_title(raw_name)
 
 
 @router.get("/clean-title")
-def clean_title(title: str, category: str = ""):
+def clean_title(title: str, category: str = "", torrent_hash: str = ''):
+    files = list_torrent_files_no_pause(torrent_hash) if torrent_hash else []
+    result = recognize(title, [f for f in files if f.get('selected', True)])
     return {
+        **result,
         "status": "ok",
-        "cleaned_title": clean_release_title(title),
         "category_type": normalize_media_type(category, ""),
-        "recommended_media_type": recommend_media_type(title).media_type,
+        "recommended_media_type": result['media_type'],
     }
 
 
@@ -186,6 +95,7 @@ async def analyze(
     media_type: str = Form(...),
     manual_query: str = Form(""),
     auto_type: bool = Form(False),
+    media_format: str = Form('', pattern='^(movie|tv)?$'),
 ):
     has_file = torrent_file is not None and bool(getattr(torrent_file, "filename", None))
     has_magnet = bool(magnet and magnet.strip())
@@ -212,44 +122,76 @@ async def analyze(
         raw_name = manual_query.strip()
         info_hash = ""
 
-    try:
-        parsed = await asyncio.to_thread(guessit, raw_name) if raw_name else {}
-    except Exception:
-        parsed = {}
-
-    candidates = extract_title_candidates(raw_name)
-    rec = recommend_media_type(raw_name, candidates)
-    recommended_media_type = rec.media_type
-    rec_reason = rec.reason
+    recognition = await asyncio.to_thread(recognize, raw_name, parsed_torrent['files'] if has_file else [])
+    candidates = recognition['title_candidates']
+    recommended_media_type = recognition['media_type']
     if auto_type:
-        media_type = rec.media_type
-
-    try:
-        query = await asyncio.to_thread(get_tmdb_query, raw_name, manual_query)
-    except Exception:
-        query = manual_query or (candidates.primary if candidates else raw_name) or ""
-
-    try:
-        season_info = parse_season_episode(raw_name) if raw_name else {}
-    except Exception:
-        season_info = {}
-
-    if media_type in {"movie", "cartoon"}:
-        tmdb_type = "movie"
-    else:
-        tmdb_type = "tv"
+        media_type = recommended_media_type
+    if manual_query.strip():
+        manual = recognition if not (has_magnet or has_file) else await asyncio.to_thread(recognize, manual_query.strip())
+        candidates = manual['title_candidates']
+        recognition['year'] = manual['year']
+        recognition['year_source'] = 'query'
+        recognition['year_confidence'] = manual['year_confidence']
+        if manual is not recognition:
+            recognition['season_year'] = manual['season_year']
+            recognition['edition_year'] = manual['edition_year']
+        recognition['reasons'] = [reason for reason in recognition['reasons'] if not reason.startswith('год ')]
+    query = candidates.primary
+    queries = [name for name in candidates if name]
+    tmdb_type = resolve_format(media_type, media_format or recognition['media_format'])
+    flexible = auto_type or media_type in ('anime', 'cartoon')
+    both = flexible and not media_format and (recognition['confidence'] != 'high' or tmdb_type == 'movie')
 
     results = []
+    best = None
     tmdb_warning = ""
     tmdb_state = "ok"
 
     try:
-        try:
-            results = await search_tmdb(str(query), tmdb_type, candidates=candidates)
-        except TypeError:
-            results = await search_tmdb(str(query), tmdb_type)
+        results, best, partial = await ranked_search(search_tmdb, queries, tmdb_type, recognition['year'], both)
+        exact = [row for row in results if row['exact']]
+        if not partial and not best and len(exact) == 1 and exact[0]['media_type'] == tmdb_type:
+            candidate = exact[0]
+            premiere = candidate.get('year', '')
+            if valid_year(premiere) and not recognition['year']:
+                best = candidate
+            elif premiere and recognition['year'] and premiere != recognition['year']:
+                recognition.update(conflict=True, confidence='low', year_confidence='low')
+                recognition['reasons'].append(f'год TMDB {premiere} отличается от года раздачи')
+        if partial:
+            tmdb_warning = 'TMDB: доступна только часть результатов'
+        matches = {row['media_type'] for row in results if row['exact'] and
+                   (not recognition['year'] or row['same_year'])}
+        if len(matches) > 1:
+            recognition.update(confidence='low', conflict=True)
+            recognition['reasons'].append('TMDB: найдены и фильм, и сериал')
+        elif len({row['id'] for row in exact if not recognition['year'] or row['same_year']}) > 1:
+            recognition.update(confidence='low', year_confidence='low', conflict=True)
+            recognition['reasons'].append('TMDB: несколько совпадений. Выберите карточку вручную.')
+        if best and not recognition['conflict']:
+            previous = await asyncio.to_thread(db.confirmed_year, best['id'], best['media_type'])
+            recognition.update(year=previous or best['year'], year_source='history' if previous else 'tmdb',
+                               year_confidence='high')
+            if previous and previous != best['year']:
+                recognition['reasons'].append(f"история: {previous}, TMDB: {best['year']}; проверьте год")
+                recognition.update(year_confidence='low', conflict=True)
+            if recognition['season_year'] and recognition['season_year'] != recognition['year']:
+                recognition['reasons'].append('для папки сериала выбран год премьеры')
+            tmdb_type = best['media_type']
+            if recommended_media_type in ('movie', 'tv'):
+                recommended_media_type = tmdb_type
+                if best.get('animation'):
+                    recommended_media_type = 'anime' if best.get('japanese') else 'cartoon'
+            if auto_type:
+                media_type = recommended_media_type
+            recognition['confidence'] = 'low' if recognition['conflict'] else 'high'
+            recognition['reasons'].append('TMDB: найдено совпадение')
 
-        if not results:
+        if not queries:
+            tmdb_state = 'empty'
+            tmdb_warning = 'В magnet нет названия. Введите его для поиска.'
+        elif not results:
             tmdb_state = "empty" if config.TMDB_API_KEY else "disabled"
             from config import TMDB_API_KEY
 
@@ -260,6 +202,7 @@ async def analyze(
             elif query:
                 tmdb_warning = f"В TMDB ничего не найдено по запросу: '{query}'"
     except Exception as exc:
+        best = None
         tmdb_state = "unavailable"
         tmdb_warning = f"Ошибка связи с TMDB: {exc}"
 
@@ -267,8 +210,18 @@ async def analyze(
         "status": "ok",
         "raw_name": raw_name,
         "cleaned_query": query,
-        "parsed": parsed,
-        "season_info": season_info,
+        "parsed": recognition['parsed'],
+        "season_info": recognition['season_info'],
+        "year": recognition['year'],
+        'year_source': recognition['year_source'],
+        'year_confidence': recognition['year_confidence'],
+        'season_year': recognition['season_year'],
+        'edition_year': recognition['edition_year'],
+        'tmdb_id': best['id'] if best and not recognition['conflict'] else 0,
+        "confidence": recognition['confidence'],
+        "conflict": recognition['conflict'],
+        "video_count": recognition['video_count'],
+        "media_format": tmdb_type,
         "query": query,
         "media_type": media_type,
         "tmdb_type": tmdb_type,
@@ -277,7 +230,7 @@ async def analyze(
         "tmdb_warning": tmdb_warning,
         "tmdb_state": tmdb_state,
         "recommended_media_type": recommended_media_type,
-        "recommendation_reason": rec_reason,
+        "recommendation_reason": '; '.join(recognition['reasons']),
         "title_candidates": candidates,
     }
 
@@ -293,12 +246,19 @@ def add(
     title: str = Form(""),
     plex_title: str = Form(""),
     year: str = Form(""),
-    season: int = Form(1),
-    episode: int = Form(1),
+    season: int | None = Form(None, ge=0, le=999),
+    episode: int | None = Form(None, ge=0, le=9999),
     episode_title: str = Form(""),
     season_pack: bool = Form(False),
-    start_episode: int = Form(1),
+    start_episode: int | None = Form(None, ge=0, le=9999),
+    number_locks: int | None = Form(None, ge=0, le=7),
     review_required: bool = Form(False),
+    media_format: str = Form('', pattern='^(movie|tv)?$'),
+    auto_recognize: bool = Form(False),
+    year_source: str = Form(''),
+    season_year: str = Form(''),
+    edition_year: str = Form(''),
+    tmdb_id: int = Form(0),
 ):
     selective = request.url.path.endswith("/add-selective")
     if bool(torrent_file and torrent_file.filename) == bool(magnet.strip()):
@@ -319,6 +279,11 @@ def add(
             return failure("Для magnet нужен BTIH (hex или base32)")
         name = extract_name_from_magnet(magnet)
     label = plex_title.strip() or title.strip() or clean_release_title(name)
+    try:
+        dates = job_dates(recognize(name, parsed['files'] if torrent_file else []), year, year_source,
+                          tmdb_id, resolve_format(media_type, media_format), season_year, edition_year)
+    except ValueError as exc:
+        return failure(exc)
     if get_torrent_by_hash(key):
         return failure("Раздача уже есть в qBittorrent. Создайте задачу из списка раздач.", 409)
     job = dict(
@@ -326,17 +291,22 @@ def add(
         media_type=media_type,
         title=title.strip() or label,
         plex_title=label,
-        year=year.strip(),
-        season=season,
-        episode=episode,
+        **dates,
+        number_locks=number_locks if number_locks is not None else sum(
+            bit for bit, value in ((1, season), (2, episode), (4, start_episode)) if value is not None),
+        season=season if season is not None else 1,
+        episode=episode if episode is not None else 1,
         episode_title=episode_title.strip(),
         season_pack=season_pack,
-        start_episode=start_episode,
+        start_episode=start_episode if start_episode is not None else 1,
         file_selection_required=selective,
         review_required=review_required,
+        media_format=resolve_format(media_type, media_format),
+        auto_recognize=auto_recognize and not torrent_file,
     )
     state = ("waiting_files" if selective else "queued_space") if torrent_file else "metadata"
-    jid = upsert_job(**job, initial_status="adding", resume_status=state)
+    pending = (category, magnet.strip(), torrent_file.filename if torrent_file else '', data if torrent_file else None)
+    jid = upsert_job(**job, initial_status="adding", resume_status=state, pending_add=pending)
     try:
         if torrent_file:
             result = add_torrent_file(
@@ -347,6 +317,26 @@ def add(
     except Exception as exc:
         set_job_status_by_id(jid, "error", str(exc))
         return failure(exc, 503)
-    set_job_status_by_id(jid, state)
+    complete_add(jid, state)
     background_tasks.add_task(watcher.run_auto_import_once)
     return {"status": "waiting_files" if selective else "added", "state": state, "qbit": result, "job": job}
+
+
+def complete_add(jid, state):
+    with closing(db.get_conn()) as conn, conn:
+        conn.execute("UPDATE import_jobs SET status=?,error='' WHERE id=? AND status='adding'", (state, jid))
+        conn.execute('DELETE FROM pending_add WHERE job_id=?', (jid,))
+
+
+def retry_add(jid, row):
+    job = db.get_job_by_id(jid)
+    try:
+        if not get_torrent_by_hash(job['torrent_hash']):
+            if row['magnet']:
+                add_magnet(row['magnet'], row['category'])
+            else:
+                add_torrent_file(file_bytes=row['payload'], filename=row['filename'], category=row['category'], stopped=True)
+        complete_add(jid, job['resume_status'])
+    except Exception as exc:
+        set_job_status_by_id(jid, 'error', str(exc))
+        raise RuntimeError(str(exc)) from exc

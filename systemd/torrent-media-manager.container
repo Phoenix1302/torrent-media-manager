@@ -2,10 +2,11 @@
 Description=Torrent Media Manager stable
 After=network-online.target
 Wants=network-online.target
+RequiresMountsFor=/mnt/dlc_data/torrents /mnt/main_data/Media
 
 [Container]
 ContainerName=torrent-media-manager
-Image=localhost/torrent-media-manager_torrent-media-manager:v1.2.2
+Image=localhost/torrent-media-manager_torrent-media-manager:v1.3.2
 Network=host
 # Container execution user (UID:GID) and supplementary group
 # User 1000:1000 (smbwriter), Group 1003 (qbittorrent-nox)

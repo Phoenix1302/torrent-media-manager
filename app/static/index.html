@@ -177,6 +177,14 @@
               </div>
             </div>
 
+            <div id="formatRow" hidden>
+              <label for="mediaFormat">Формат импорта</label>
+              <select id="mediaFormat" onchange="onFormatChange()">
+                <option value="movie">Полнометражный фильм</option>
+                <option value="tv">Сериал / сезон</option>
+              </select>
+            </div>
+            <div id="recognitionSummary" role="status" hidden></div>
             <!-- Action: Analyze -->
             <button class="btn btn-secondary btn-block" id="btnAnalyze" onclick="handleAnalyze()">
               <span>🔍 Анализировать и найти метаданные в TMDB</span>
@@ -198,7 +206,8 @@
             <div class="row">
               <div>
                 <label for="year">Год выпуска</label>
-                <input type="text" id="year" placeholder="2023">
+                <input type="text" id="year" inputmode="numeric" placeholder="2023" aria-describedby="yearHint" oninput="editYear()">
+                <small id="yearHint" role="status"></small>
               </div>
               <div>
                 <label for="titleFromTmdb">TMDB Заголовок</label>
@@ -215,11 +224,11 @@
                 </div>
                 <div>
                   <label for="episode">Серия</label>
-                  <input id="episode" type="number" min="1" value="1">
+                  <input id="episode" type="number" min="0" max="9999" value="1">
                 </div>
                 <div>
                   <label for="startEpisode">Старт. серия</label>
-                  <input id="startEpisode" type="number" min="1" value="1">
+                  <input id="startEpisode" type="number" min="0" max="9999" value="1">
                 </div>
               </div>
 

@@ -49,6 +49,7 @@ function renderJobs() {
     checking: {class:'badge-info',label:'Проверка раздачи'},
     starting: {class:'badge-info',label:'Запуск загрузки'},
     retry_pending: {class:'badge-warn',label:'Ожидает повтора'},
+    copying_stage: {class:'badge-info',label:'Копирование рабочих файлов'},
     resume_import: {class:'badge-info',label:'Продолжение импорта'},
     import_review: {class:'badge-warn',label:'Проверка назначений'},
     metadata: { class: 'badge-info', label: 'Получение метаданных' },
@@ -77,7 +78,7 @@ function renderJobs() {
             <div class="job-title">${title}</div>
             <div class="job-meta-row">
               <span class="badge ${badge.class}">${badge.label}</span>
-              <span>Категория: ${escapeHtml(job.media_type || "")}</span>
+              <span>Категория: ${escapeHtml(job.media_type || "")} · ${job.media_format === 'tv' ? 'Сериал' : 'Фильм'}</span>
               ${job.year ? `<span>Год: ${escapeHtml(job.year)}</span>` : ""}
               <span>Hash: <code>${hashSnippet}</code></span>
             </div>

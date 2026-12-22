@@ -18,9 +18,9 @@ from qbit import (
     select_torrent_files,
 )
 from services.categories import normalize_media_type
-from title_cleaner import (
-    recommend_media_type,
-)
+from services.recognition import recognize
+from services.categories import media_format as resolve_format
+from services.years import job_dates
 
 router = APIRouter()
 
@@ -70,19 +70,36 @@ def create_job_for_existing_torrent(
     title: str = Form(...),
     plex_title: str = Form(""),
     year: str = Form(""),
-    season: int = Form(1),
-    episode: int = Form(1),
+    season: int | None = Form(None, ge=0, le=999),
+    episode: int | None = Form(None, ge=0, le=9999),
     episode_title: str = Form(""),
-    season_pack: bool = Form(False),
-    start_episode: int = Form(1),
+    season_pack: bool | None = Form(None),
+    start_episode: int | None = Form(None, ge=0, le=9999),
+    number_locks: int | None = Form(None, ge=0, le=7),
     review_required: bool = Form(False),
+    media_format: str = Form('', pattern='^(movie|tv)?$'),
+    year_source: str = Form(''),
+    season_year: str = Form(''),
+    edition_year: str = Form(''),
+    tmdb_id: int = Form(0),
 ):
+    info = {}
     if media_type == "auto":
         torrent = get_torrent_by_hash(torrent_hash) or {}
         category = torrent.get("category")
-        media_type = normalize_media_type(category, recommend_media_type(title).media_type)
+        result = recognize(torrent.get('name') or title)
+        media_type = normalize_media_type(category, result['media_type'])
+        media_format = media_format or result['media_format']
+        info = result['season_info']
     else:
         media_type = normalize_media_type(media_type)
+        result = recognize(title)
+
+    try:
+        dates = job_dates(result, year, year_source, tmdb_id, resolve_format(media_type, media_format),
+                          season_year, edition_year)
+    except ValueError as exc:
+        return failure(exc)
 
     final_title = plex_title.strip() or title.strip()
 
@@ -91,12 +108,15 @@ def create_job_for_existing_torrent(
         media_type=media_type,
         title=title.strip(),
         plex_title=final_title,
-        year=year.strip(),
-        season=season,
-        episode=episode,
+        **dates,
+        media_format=media_format,
+        season=season if season is not None else (info.get('season') if info.get('season') is not None else 1),
+        number_locks=number_locks if number_locks is not None else sum(
+            bit for bit, value in ((1, season), (2, episode), (4, start_episode)) if value is not None),
+        episode=episode if episode is not None else (info['episode'] if info.get('episode') is not None else 1),
         episode_title=episode_title.strip(),
-        season_pack=season_pack,
-        start_episode=start_episode,
+        season_pack=season_pack if season_pack is not None else info.get('season_pack', False),
+        start_episode=start_episode if start_episode is not None else (info['start_episode'] if info.get('start_episode') is not None else 1),
         file_selection_required=False,
         review_required=review_required,
     )

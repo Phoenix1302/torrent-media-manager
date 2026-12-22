@@ -22,6 +22,8 @@ const State = {
   filterJobsStatus: "all",
   isMuxingActive: false,
   mediaTypeLocked: false,
+  formatLocked: false,
+  episodeEdited: false,
   currentRecommendation: null
 };
 
@@ -212,7 +214,7 @@ const Modal = {
     });
   },
 
-  createJob({ cleanTitle = "", qbitCategory = "", detectedCategory = "movie", hash = "" } = {}) {
+  createJob({ cleanTitle = "", qbitCategory = "", detectedCategory = "movie", hash = "", analysis = {} } = {}) {
     return new Promise((resolve) => {
       const old = document.getElementById("activeModalBackdrop");
       if (old) old.remove();
@@ -222,6 +224,7 @@ const Modal = {
       backdrop.className = "modal-backdrop";
 
       const initialCategory = qbitCategory || detectedCategory || "movie";
+      const info = analysis.season_info || {};
 
       backdrop.innerHTML = `
         <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalCreateJobTitle">
@@ -250,8 +253,19 @@ const Modal = {
               </select>
             </div>
             <div style="font-size: 11px; color: var(--muted); line-height: 1.4;">
+              <label for="modalYear">Год премьеры</label><input id="modalYear" inputmode="numeric" value="${escapeHtml(analysis.year || '')}" oninput="validateYear(this)">
+              ${analysis.season_year ? `Год сезона: ${escapeHtml(analysis.season_year)}` : ''}
+              ${analysis.edition_year ? `Переиздание: ${escapeHtml(analysis.edition_year)}` : ''}
+              <div id="modalFormatRow"><label for="modalFormat">Формат</label>
+                <select id="modalFormat"><option value="movie">Фильм</option><option value="tv">Сериал</option></select>
+              </div>
+              <div id="modalEpisodes">
+                <label for="modalSeason">Сезон</label><input id="modalSeason" type="number" min="0" max="999" oninput="this.dataset.edited='1'" value="${Number(info.season ?? 1)}">
+                <label for="modalEpisode">Серия / первая серия</label><input id="modalEpisode" type="number" min="0" max="9999" oninput="this.dataset.edited='1'" value="${Number(info.episode ?? info.start_episode ?? 1)}">
+                <label class="checkbox-row"><input id="modalPack" type="checkbox" ${info.season_pack ? 'checked' : ''}>Сезон целиком</label>
+              </div>
               Хэш торрента: <code>${escapeHtml((hash || "").slice(0, 8))}</code>
-              <label class="checkbox-row"><input id="modalReview" type="checkbox">Проверить план импорта</label>
+              <label class="checkbox-row"><input id="modalReview" type="checkbox" ${analysis.conflict ? 'checked' : ''}>Проверить план импорта</label>
             </div>
           </div>
           <div class="modal-footer">
@@ -284,7 +298,11 @@ const Modal = {
           if (act === "confirm") {
             const titleVal = (document.getElementById("modalJobTitleInput")?.value || "").trim() || cleanTitle;
             const typeVal = document.getElementById("modalJobMediaTypeSelect")?.value || initialCategory;
-            finish({ title: titleVal, mediaType: typeVal, review: $('modalReview').checked });
+            if (!validateYear($('modalYear'))) return $('modalYear').reportValidity();
+            finish({ title: titleVal, mediaType: typeVal, review: $('modalReview').checked,
+              year:$('modalYear').value, format:$('modalFormat').value, season:$('modalSeason').value,
+              locks:($('modalSeason').dataset.edited ? 1 : 0) | ($('modalEpisode').dataset.edited ? 6 : 0),
+              episode:$('modalEpisode').value, pack:$('modalPack').checked });
           } else {
             finish(null);
           }
@@ -297,6 +315,18 @@ const Modal = {
 
       document.addEventListener("keydown", onKey);
       document.body.appendChild(backdrop);
+      const format = $('modalFormat');
+      format.value = analysis.media_format || (initialCategory === 'anime' ? 'tv' : 'movie');
+      function syncFormat() {
+        const type = $('modalJobMediaTypeSelect').value;
+        const fixed = type === 'movie' || type === 'tv';
+        $('modalFormatRow').hidden = fixed;
+        if (fixed) format.value = type;
+        $('modalEpisodes').hidden = format.value !== 'tv';
+      }
+      $('modalJobMediaTypeSelect').onchange = syncFormat;
+      format.onchange = syncFormat;
+      syncFormat();
       requestAnimationFrame(() => {
         backdrop.classList.add("show");
         const inp = backdrop.querySelector("#modalJobTitleInput");
@@ -312,6 +342,7 @@ window.Modal = Modal;
    ========================================================================== */
 function toggleMediaTypeLock() {
   State.mediaTypeLocked = !State.mediaTypeLocked;
+  if (!State.mediaTypeLocked) State.formatLocked = false;
   updateMediaTypeLockUi();
   Toast.info(State.mediaTypeLocked ? "Категория зафиксирована (автовыбор отключен)" : "Автовыбор категории включен");
 }
@@ -331,10 +362,16 @@ function updateMediaTypeLockUi() {
   }
 }
 
-function onMediaTypeUserChange() {
+function onMediaTypeUserChange(layout) {
+  State.selectedTmdbItem = null;
+  if (State.dates) State.dates.tmdb_id = 0;
+  State.analysisId++;
+  restoreAnalyzeButton();
+  State.formatLocked = Boolean(layout);
   State.mediaTypeLocked = true;
   updateMediaTypeLockUi();
-  onMediaTypeChange();
+  onMediaTypeChange(layout || State.currentRecommendation?.format);
+  $('recognitionSummary').hidden = true;
   State.tmdbSnapshot = null;
   State.lastTmdbWarning = '';
   renderTmdbResults([]);
@@ -346,6 +383,7 @@ function applyMediaTypeRecommendation() {
   if (targetVal) {
     $("mediaType").value = targetVal;
     State.mediaTypeLocked = false;
+    State.formatLocked = false;
     updateMediaTypeLockUi();
     onMediaTypeChange();
     handleAnalyze();

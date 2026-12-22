@@ -83,6 +83,8 @@ def test_restart_on_episode_17(tmp_path, monkeypatch, mode):
 def test_crash_before_history_commit(tmp_path, monkeypatch):
     source = season(tmp_path)
     j = job(initial_status="importing")
+    for path in source.iterdir():
+        manager.staging.register(j['id'], path)
     with monkeypatch.context() as m:
         m.setattr(db, "record_import_history", Mock(side_effect=SystemExit))
         with pytest.raises(SystemExit):
@@ -95,9 +97,11 @@ def test_crash_before_history_commit(tmp_path, monkeypatch):
 
 def test_cleanup_retries(tmp_path, monkeypatch):
     stage = season(tmp_path)
+    for path in stage.iterdir():
+        manager.staging.register(1, path)
     monkeypatch.setattr(config, "STAGING_CLEANUP_RETRY_SECONDS", 0)
     with monkeypatch.context() as m:
-        m.setattr(importer, "cleanup_path", Mock(side_effect=OSError("busy")))
+        m.setattr(manager.staging, 'remove_owned', Mock(side_effect=OSError('busy')))
         manager.create_plan(job(initial_status="importing"), stage, "skip_mux", stage)
     assert not db.list_jobs() and stage.exists()
     db.init_db()
@@ -434,6 +438,7 @@ def test_replaced_source_before_retry(tmp_path, monkeypatch):
 
 def test_history_transaction_failure(tmp_path, monkeypatch):
     source = season(tmp_path, 1)
+    manager.staging.register(1, source / 'S01E01.mkv')
     job(initial_status="needs_mux")
     db.set_mux_info("abc", "needs_mux", str(source))
     with closing(db.get_conn()) as conn, conn:
@@ -490,9 +495,12 @@ def test_corrupt_stage_not_imported(tmp_path, monkeypatch):
     source = season(tmp_path, 1)
     monkeypatch.setattr(watcher, "STAGING_PATH", str(tmp_path / "stage"))
     monkeypatch.setattr(watcher.shutil, "copy2", lambda src, dst: dst.write_bytes(b"x"))
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError, match='Копирование прервано'):
         watcher.prepare_stage(job(), {}, [(source / "S01E01.mkv", Path("episode.mkv"))])
-    assert not list((tmp_path / "stage").iterdir()) and not db.list_history()
+    db.init_db()
+    interrupted = db.get_job_by_id(1)
+    assert interrupted['status'] == 'error' and not db.list_history()
+    assert Path(interrupted['staging_path']).exists()
 
 
 def test_qbit_changed_priorities(monkeypatch):
@@ -603,12 +611,12 @@ async def test_mux_workers_bounded_and_released(monkeypatch, tmp_path):
         return {"warnings": ["warning"], "result_dir": "result"}
 
     update = Mock()
-    monkeypatch.setattr(muxer, "update_mux_selection", update)
+    monkeypatch.setattr(muxer.stage_files, 'commit_mux', update)
     monkeypatch.setattr(muxer, "mux_release_async", attempt)
     monkeypatch.setattr(muxer, "_slots", asyncio.Semaphore(2))
     await asyncio.gather(*(muxer.run_mux_job_async(jid, tmp_path, {}) for jid in range(100)))
     assert peak == 2 and update.call_count == 100
-    assert all(call.kwargs["error"] == "warning" for call in update.call_args_list)
+    assert all(call.args[1]['warnings'] == ['warning'] for call in update.call_args_list)
     assert all(muxer.get_mux_progress(jid) is None for jid in range(100))
 
 
@@ -749,9 +757,10 @@ def test_queued_checking_is_not_start_confirmation(monkeypatch):
 
 def test_cleanup_preserves_changed_mux_target(tmp_path, monkeypatch):
     stage = season(tmp_path, 1)
+    manager.staging.register(1, stage / 'S01E01.mkv')
     monkeypatch.setattr(config, "STAGING_CLEANUP_RETRY_SECONDS", 0)
     with monkeypatch.context() as m:
-        m.setattr(importer, "cleanup_path", Mock(side_effect=OSError("busy")))
+        m.setattr(manager.staging, 'remove_owned', Mock(side_effect=OSError('busy')))
         manager.create_plan(job(initial_status="importing"), stage, "skip_mux", stage)
     published = next((tmp_path / "shows").rglob("*.mkv"))
     published.write_bytes(b"X")

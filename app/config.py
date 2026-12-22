@@ -1,6 +1,6 @@
 import os
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.2"
 
 
 def env_bool(name: str, default: bool = False) -> bool:

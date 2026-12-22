@@ -491,7 +491,6 @@ def test_mux_api_endpoints(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(main.mux, "get_job_by_id", lambda jid: fake_job if jid == 99 else None)
     monkeypatch.setattr(database, "get_job_by_id", lambda jid: fake_job if jid == 99 else None)
-    monkeypatch.setattr(main.mux, "update_mux_selection", lambda **kw: None)
 
     client = TestClient(main.app)
 

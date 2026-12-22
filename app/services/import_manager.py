@@ -10,6 +10,8 @@ from threading import Lock
 import config
 import database as db
 import importer
+from services import staging
+from services.categories import media_format
 from space_manager import MediaSpaceError, check_media
 
 log = logging.getLogger(__name__)
@@ -17,7 +19,8 @@ cleanup_lock = Lock()
 
 
 def metadata(job):
-    return {"title": job["plex_title"] or job["title"], "year": job["year"] or ""}
+    return {"title": job["plex_title"] or job["title"], "year": job["year"] or "", 'number_locks': job.get('number_locks', 0),
+            "media_format": media_format(job['media_type'], job.get('media_format'))}
 
 
 def read_plan(jid):
@@ -42,17 +45,31 @@ def create_plan(job, source, mode, stage=None):
     options = {k: job[k] for k in ("season", "episode", "episode_title", "season_pack", "start_episode")}
     preview = importer.preview_import_from_path(source, job["media_type"], metadata(job), **options)
     items = preview.get("items", [preview])
+    if mode == 'confirm_mux':
+        if {str(item['source']) for item in items} != staging.verify_mux(jid, source):
+            raise ValueError('План импорта не соответствует результату склейки')
     review = bool(job["review_required"])
-    movie = job["media_type"] in ("movie", "cartoon")
+    if Path(source).is_file():
+        from media_scan import is_extra
+        review = review or is_extra(Path(source).name)
+    movie = metadata(job)['media_format'] == 'movie'
     if movie and Path(source).is_dir():
         candidates = importer.find_video_files(source)
         if len(candidates) > 1:
             review = True
-            root = importer.MOVIES_PATH if job["media_type"] == "movie" else importer.CARTOONS_PATH
+            root = importer.library_root(job['media_type'])
             items = [
                 dict(source=str(path), target=importer.build_movie_target(metadata(job), path, root))
                 for path in candidates
             ]
+    if review and Path(source).is_dir() and mode != 'confirm_mux':
+        from media_scan import VIDEO_EXTENSIONS, is_extra
+        for path in Path(source).rglob('*'):
+            relative = path.relative_to(source)
+            if (relative.parts[0] != 'Result' and is_extra(relative) and path.suffix.lower() in VIDEO_EXTENSIONS
+                    and path.is_file() and path.stat().st_size):
+                extra = importer.preview_import_from_path(path, job['media_type'], metadata(job), **options)
+                items.append(dict(extra.get('items', [extra])[0], extra=True))
     seen = set()
     rows = []
     for pos, item in enumerate(items):
@@ -64,7 +81,7 @@ def create_plan(job, source, mode, stage=None):
         seen.add(pair)
         if dst.exists() and not importer.same_contents(src, dst):
             review = True
-        included = not movie or str(src) == preview["source"]
+        included = not item.get('extra') and (not movie or str(src) == preview["source"])
         rows.append(
             (
                 jid,
@@ -113,12 +130,12 @@ def edit_plan(job, revision, edits, confirm):
     rows = []
     for item, edit in zip(items, edits):
         if item["season"] is not None:
-            root = importer.TV_PATH if job["media_type"] == "tv" else importer.ANIME_PATH
+            root = importer.library_root(job['media_type'])
             target = importer.build_show_target(
                 metadata(job), Path(item["source"]), root, edit.season, edit.episode, edit.episode_title
             )
         else:
-            root = importer.MOVIES_PATH if job["media_type"] == "movie" else importer.CARTOONS_PATH
+            root = importer.library_root(job['media_type'])
             movie = metadata(job)
             movie["title"] = edit.episode_title.strip() or movie["title"]
             target = importer.build_movie_target(movie, Path(item["source"]), root)
@@ -168,6 +185,8 @@ def execute_plan(job):
     results = []
     cleanup = []
     try:
+        if plan['mode'] == 'confirm_mux':
+            staging.verify_mux(jid, job['mux_result_path'])
         if plan["method"] == "copy":
             check_media(Path(items[0]["target"]).parent, plan["required_bytes"])
         for item in items:
@@ -180,14 +199,20 @@ def execute_plan(job):
             ):
                 raise ValueError(f"Изменился исходный файл: {src}")
             result = importer.import_file(src, dst, plan["method"])
+            published = staging.identity(dst)
+            if published[2] != item['size'] or not importer.same_contents(src, dst):
+                raise ValueError(f'Результат не совпадает с исходником: {dst}')
+            if staging.identity(dst) != published:
+                raise ValueError(f'Результат изменён при проверке: {dst}')
+            item['published'] = json.dumps(published)
             after = src.stat()
             if not stat_equal(stat, after):
                 raise ValueError(f"Файл изменился при импорте: {src}")
             state = "imported" if item["state"] == "imported" else result["status"]
             with closing(db.get_conn()) as conn, conn:
                 conn.execute(
-                    "UPDATE import_files SET state=? WHERE job_id=? AND position=?",
-                    (state, jid, item["position"]),
+                    "UPDATE import_files SET state=?,published=? WHERE job_id=? AND position=?",
+                    (state, item['published'], jid, item["position"]),
                 )
             results.append(
                 dict(
@@ -203,7 +228,7 @@ def execute_plan(job):
                 cleanup.append([str(src), str(dst), stat.st_dev, stat.st_ino, stat.st_mtime_ns])
         for item in items:
             target = Path(item["target"])
-            if target.is_symlink() or target.stat().st_size != item["size"]:
+            if staging.identity(target) != json.loads(item['published']):
                 raise ValueError(f"Результат изменён: {target}")
         if plan["stage"]:
             stage = Path(plan["stage"])
@@ -211,7 +236,12 @@ def execute_plan(job):
                 raise ValueError("Каталог медиатеки совпадает со staging")
             stat = stage.stat()
             cleanup.append([str(stage), None, stat.st_dev, stat.st_ino, None])
+        if plan['mode'] == 'confirm_mux':
+            staging.verify_mux(jid, job['mux_result_path'])
         details = {"mode": plan["mode"], "result": {"imported_items": results, "imported": len(results)}}
+        details['media_format'] = metadata(job)['media_format']
+        for key in ('tmdb_id', 'tmdb_type', 'year_source', 'season_year', 'edition_year'):
+            details[key] = job.get(key)
         if items[0]["season"] is not None:
             job = dict(job, season=items[0]["season"], episode=items[0]["episode"])
         elif items[0]["episode_title"].strip():
@@ -263,19 +293,21 @@ def run_cleanup():
                         if source.resolve().parent != Path(config.STAGING_PATH).resolve():
                             raise OSError(f"Неизвестный каталог staging: {path}")
                         files = conn.execute(
-                            """SELECT source,target,size FROM import_files
+                            """SELECT source,target,size,published FROM import_files
                             WHERE job_id=? AND included=1""",
                             (row["job_id"],),
                         ).fetchall()
                         for item in files:
                             published = Path(item["target"])
+                            if item['published'] and staging.identity(published) != json.loads(item['published']):
+                                raise OSError(f'Результат заменён: {published}')
                             if published.is_symlink() or published.stat().st_size != item["size"]:
                                 raise OSError(f"Результат изменён: {published}")
                             staged_file = Path(item["source"])
                             if staged_file.exists() and not importer.same_contents(staged_file, published):
                                 raise OSError(f"Результат изменён: {published}")
-                        importer.cleanup_path(source)
-            except OSError as exc:
+                        staging.remove_owned(conn, row['job_id'], source)
+            except (OSError, ValueError) as exc:
                 log.warning("Cleanup pending: %s", exc)
                 with conn:
                     conn.execute(
@@ -285,6 +317,7 @@ def run_cleanup():
             else:
                 with conn:
                     conn.execute("DELETE FROM cleanup_queue WHERE job_id=?", (row["job_id"],))
+                    db.forget_journals(conn, row['job_id'])
 
 
 def resume_pending():

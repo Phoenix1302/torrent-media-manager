@@ -149,10 +149,93 @@ function clearSelectedTorrentFile() {
   Toast.info(".torrent файл удален из формы");
 }
 
-function onMediaTypeChange() {
+function onMediaTypeChange(layout) {
   const type = $("mediaType").value;
-  const isEpisodic = (type === "tv" || type === "anime");
-  $("episodeFields").style.display = isEpisodic ? "block" : "none";
+  const flexible = type === 'anime' || type === 'cartoon';
+  $('formatRow').hidden = !flexible;
+  $('mediaFormat').value = flexible ? (layout || (type === 'anime' ? 'tv' : 'movie')) : type;
+  $('episodeFields').style.display = $('mediaFormat').value === 'tv' ? 'block' : 'none';
+}
+
+document.addEventListener('input', event => {
+  if (event.target.closest('#episodeFields')) State.episodeEdited = true;
+  const bit = {season:1, episode:2, startEpisode:4}[event.target.id];
+  if (bit) State.numberLocks = (State.numberLocks || 0) | bit;
+  if (event.target.id === 'plexTitle') State.plexEdited = true;
+  if (event.target.id === 'magnetInput' && State.analysisSource && State.analysisSource !== event.target.value.trim()) {
+    invalidateRelease();
+  }
+});
+
+function invalidateRelease() {
+  State.analysisId++;
+  restoreAnalyzeButton();
+  State.analysisSource = null;
+  State.analysisQuery = '';
+  State.selectedTmdbItem = null;
+  State.tmdbSnapshot = null;
+  State.lastTmdbWarning = '';
+  State.episodeEdited = State.plexEdited = State.formatLocked = false;
+  State.numberLocks = 0;
+  State.currentRecommendation = null;
+  $('mediaTypeRecBadge').style.display = 'none';
+  $('recognitionSummary').hidden = true;
+  for (const key of ['titleFromTmdb','plexTitle','episodeTitle','manualQuery']) $(key).value = '';
+  for (const key of ['season','episode','startEpisode']) $(key).value = '1';
+  $('seasonPack').checked = $('reviewRequired').checked = false;
+  resetYear();
+  renderTmdbResults([]);
+}
+
+function onFormatChange() {
+  State.formatLocked = true;
+  onMediaTypeUserChange($('mediaFormat').value);
+}
+
+function validateYear(input) {
+  const text = input.value.trim();
+  const max = new Date().getFullYear() + 2;
+  const valid = !text || (/^[0-9]{4}$/.test(text) && Number(text) >= 1888 && Number(text) <= max);
+  input.setCustomValidity(valid ? '' : `Укажите год от 1888 до ${max} или оставьте поле пустым`);
+  return valid;
+}
+
+function editYear() {
+  State.yearSource = 'manual';
+  validateYear($('year'));
+  updateYearHint();
+}
+
+function updateYearHint() {
+  const labels = {manual:'Введено вручную', tmdb:'TMDB', release:'Название раздачи',
+    history:'Из истории импорта', file:'Основной файл', query:'Поисковый запрос', guessit:'GuessIt'};
+  const dates = State.dates || {};
+  const hints = [labels[State.yearSource]];
+  if (dates.season_year) hints.push(`Сезон: ${dates.season_year}`);
+  if (dates.edition_year) hints.push(`Переиздание: ${dates.edition_year}`);
+  if (dates.season_year && !$('year').value) hints.push('Уточните год премьеры сериала');
+  if (dates.year_confidence === 'low' && $('year').value && State.yearSource !== 'manual') hints.push('Проверьте год');
+  $('yearHint').textContent = hints.filter(Boolean).join(' · ');
+}
+
+function resetYear() {
+  State.yearSource = '';
+  State.dates = {};
+  $('year').value = '';
+  validateYear($('year'));
+  updateYearHint();
+}
+
+function showRecognition(data) {
+  const summary = $('recognitionSummary');
+  const confidence = {high:'высокая', medium:'средняя', low:'низкая'};
+  summary.hidden = !data.confidence;
+  if (summary.hidden) return;
+  const label = data.media_format === 'tv' ? 'Сериал' : 'Фильм';
+  const warning = data.conflict ? 'Проверьте формат перед добавлением. ' : '';
+  summary.textContent = `${warning}${label} · Уверенность: ${confidence[data.confidence]}. ${data.recommendation_reason || ''}`;
+  summary.className = data.conflict ? 'badge-warn' : '';
+  if (data.conflict) $('reviewRequired').checked = true;
 }
 
 function resetAddForm() {
@@ -168,7 +251,7 @@ function resetAddForm() {
   $("manualQuery").value = "";
   $("plexTitle").value = "";
   $("titleFromTmdb").value = "";
-  $("year").value = "";
+  resetYear();
   $("season").value = "1";
   $("episode").value = "1";
   $("startEpisode").value = "1";
@@ -180,6 +263,15 @@ function resetAddForm() {
   $("tmdbCountBadge").textContent = "0 результатов";
   State.selectedTmdbItem = null;
   State.mediaTypeLocked = false;
+  State.formatLocked = false;
+  State.episodeEdited = false;
+  State.numberLocks = 0;
+  State.plexEdited = false;
+  State.analysisSource = null;
+  State.analysisQuery = '';
+  $('mediaType').value = 'movie';
+  $('recognitionSummary').hidden = true;
+  onMediaTypeChange();
   State.currentRecommendation = null;
   updateMediaTypeLockUi();
   const badge = $("mediaTypeRecBadge");
@@ -203,8 +295,24 @@ async function handleAnalyze() {
   const mode = State.addMode;
   const magnet = $("magnetInput").value.trim();
   const file = State.selectedTorrentFile;
-  const manualQuery = $("manualQuery").value.trim();
+  let manualQuery = $("manualQuery").value.trim();
   const mediaType = $("mediaType").value;
+  const source = (mode === 'file' ? file : magnet) || manualQuery;
+  if (State.analysisSource && State.analysisSource !== source) {
+    invalidateRelease();
+    if (mode === 'file' ? file : magnet) manualQuery = '';
+    $('manualQuery').value = manualQuery;
+  }
+  State.analysisSource = source;
+  if (State.analysisQuery !== manualQuery) {
+    State.selectedTmdbItem = null;
+    State.dates = {};
+    if (State.yearSource !== 'manual') resetYear();
+    $('titleFromTmdb').value = '';
+    if (!State.plexEdited) $('plexTitle').value = '';
+    renderTmdbResults([]);
+  }
+  State.analysisQuery = manualQuery;
 
   if (mode === "magnet" && !magnet && !manualQuery) {
     Toast.warn("Введите magnet-ссылку или название для поиска");
@@ -233,6 +341,7 @@ async function handleAnalyze() {
     }
 
     formData.append("auto_type", !State.mediaTypeLocked);
+    if (State.formatLocked) formData.append('media_format', $('mediaFormat').value);
     const data = await apiRequest("/api/analyze", { method: "POST", body: formData });
     if (requestId !== State.analysisId || mode !== State.addMode ||
         manualQuery !== $('manualQuery').value.trim() ||
@@ -279,11 +388,11 @@ async function handleAnalyze() {
             recInfo.value === "cartoon" ? "найдены теги анимации" :
             "полнометражный релиз"
           );
-          State.currentRecommendation = { ...recInfo, reason };
+          State.currentRecommendation = { ...recInfo, reason, format:data.media_format };
 
           const badge = $("mediaTypeRecBadge");
           if (badge) {
-            badge.innerHTML = `💡 Рекомендовано: ${recInfo.label} <span class="rec-reason">(${escapeHtml(reason)})</span>`;
+            badge.textContent = `💡 Рекомендовано: ${recInfo.label}`;
             badge.title = "Нажмите, чтобы применить рекомендацию";
             badge.style.display = "inline-flex";
           }
@@ -291,8 +400,8 @@ async function handleAnalyze() {
           // Automatically select in dropdown if user hasn't explicitly locked it
           if (!State.mediaTypeLocked) {
             $("mediaType").value = recInfo.value;
-            onMediaTypeChange();
           }
+          onMediaTypeChange(data.media_format);
         }
       }
 
@@ -302,11 +411,21 @@ async function handleAnalyze() {
         if (!$("titleFromTmdb").value) $("titleFromTmdb").value = fallbackTitle;
       }
 
-      if (data.season_info) {
-        if (data.season_info.season != null) $("season").value = data.season_info.season;
+      showRecognition(data);
+      if (!State.selectedTmdbItem) {
+        State.dates = {tmdb_id:data.tmdb_id, season_year:data.season_year,
+          edition_year:data.edition_year, year_confidence:data.year_confidence};
+        if (State.yearSource !== 'manual') {
+          $('year').value = data.year || '';
+          State.yearSource = data.year_source || '';
+        }
+        updateYearHint();
+      }
+      if (data.season_info && !State.episodeEdited) {
+        $("season").value = data.season_info.season ?? 1;
         $("seasonPack").checked = Boolean(data.season_info.season_pack);
-        if (data.season_info.episode) $("episode").value = data.season_info.episode;
-        if (data.season_info.start_episode) $("startEpisode").value = data.season_info.start_episode;
+        $("episode").value = data.season_info.episode ?? 1;
+        $("startEpisode").value = data.season_info.start_episode ?? 1;
       }
 
       if (data.tmdb_warning) {
@@ -352,7 +471,7 @@ function renderTmdbResults(items) {
         <div class="poster-body">
           <div class="poster-title" title="${title}">${title}</div>
           <div class="poster-meta">
-            <span>${escapeHtml(year)}</span>
+            <span>${escapeHtml(year)} · ${item.media_type === 'tv' ? 'Сериал' : 'Фильм'}</span>
             <span class="poster-rating">★ ${rating}</span>
           </div>
         </div>
@@ -370,9 +489,24 @@ function selectTmdbCard(index) {
   });
 
   State.selectedTmdbItem = item;
+  if (['movie', 'tv'].includes(item.media_type)) {
+    if (!State.mediaTypeLocked) {
+      const animation = item.japanese ? 'anime' : 'cartoon';
+      const suggested = State.currentRecommendation?.value;
+      const library = ['anime', 'cartoon'].includes(suggested) ? suggested : item.media_type;
+      $('mediaType').value = item.animation ? animation : library;
+    }
+    onMediaTypeChange(State.formatLocked ? $('mediaFormat').value : item.media_type);
+    $('recognitionSummary').textContent = `Выбрано в TMDB: ${item.title} · ${item.media_type === 'tv' ? 'Сериал' : 'Фильм'}`;
+  }
   $("titleFromTmdb").value = item.title || "";
-  $("plexTitle").value = item.title || "";
-  $("year").value = item.year || "";
+  if (!State.plexEdited) $("plexTitle").value = item.title || "";
+  State.dates = {...State.dates, tmdb_id:item.id, year_confidence:'high'};
+  if (State.yearSource !== 'manual') {
+    $('year').value = item.year || '';
+    State.yearSource = 'tmdb';
+  }
+  updateYearHint();
 
   Toast.info(`Выбрано: ${item.title}`);
 }
@@ -395,6 +529,15 @@ async function handleAddTorrent(selective = false) {
   }
 
   const title = $("titleFromTmdb").value.trim() || $("plexTitle").value.trim();
+  if (State.analysisSource && (State.analysisSource !== (mode === 'file' ? file : magnet) ||
+      State.analysisQuery !== $('manualQuery').value.trim())) {
+    Toast.warn('Источник или запрос изменился. Повторите анализ.');
+    return;
+  }
+  if (State.selectedTmdbItem && State.selectedTmdbItem.media_type !== $('mediaFormat').value) {
+    Toast.warn('Формат не совпадает с выбранной карточкой TMDB. Проверьте выбор.');
+    return;
+  }
   const plexTitle = $("plexTitle").value.trim() || title;
 
   if (!title && !plexTitle) {
@@ -403,6 +546,7 @@ async function handleAddTorrent(selective = false) {
   }
 
   const endpoint = selective ? "/api/add-selective" : "/api/add";
+  if (!validateYear($('year'))) return $('year').reportValidity();
   const btn = selective ? $("btnAddSelective") : $("btnAddFull");
   const origText = btn.innerHTML;
   btn.disabled = true;
@@ -417,12 +561,19 @@ async function handleAddTorrent(selective = false) {
     }
 
     formData.append("media_type", $("mediaType").value);
+    formData.append('media_format', $('mediaFormat').value);
+    formData.append('auto_recognize', !State.mediaTypeLocked && !State.selectedTmdbItem && !State.episodeEdited);
     formData.append("title", title);
     formData.append("plex_title", plexTitle);
     formData.append("year", $("year").value.trim());
+    formData.append('year_source', State.yearSource || '');
+    formData.append('tmdb_id', State.dates?.tmdb_id || 0);
+    formData.append('season_year', State.dates?.season_year || '');
+    formData.append('edition_year', State.dates?.edition_year || '');
     formData.append("season", $("season").value || '1');
-    formData.append("episode", Number($("episode").value) || 1);
-    formData.append("start_episode", Number($("startEpisode").value) || 1);
+    formData.append('number_locks', State.numberLocks || 0);
+    formData.append('episode', $('episode').value || '1');
+    formData.append('start_episode', $('startEpisode').value || '1');
     formData.append("episode_title", $("episodeTitle").value.trim());
     formData.append("season_pack", $("seasonPack").checked);
     formData.append('review_required', $('reviewRequired').checked);

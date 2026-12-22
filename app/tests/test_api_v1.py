@@ -315,6 +315,7 @@ def test_api_analyze_with_magnet_without_tmdb_key(monkeypatch):
 # --- 4. /api/add and /api/add-selective with .torrent File ---
 
 def test_api_add_with_torrent_file(monkeypatch):
+    monkeypatch.setattr(main.downloads, 'complete_add', MagicMock())
     raw_torrent, expected_hash = create_synthesized_torrent(
         name="Interstellar.2014.1080p.mkv"
     )
@@ -356,6 +357,7 @@ def test_api_add_with_torrent_file(monkeypatch):
 
 
 def test_api_add_selective_with_torrent_file(monkeypatch):
+    monkeypatch.setattr(main.downloads, 'complete_add', MagicMock())
     raw_torrent, expected_hash = create_synthesized_torrent(
         name="Breaking.Bad.S01.720p.BluRay.mkv"
     )
@@ -538,6 +540,14 @@ def test_history_recorded_on_confirm_mux(monkeypatch, tmp_path):
 
     client = TestClient(main.app)
     resp = client.post("/api/jobs/20/confirm-mux")
+    assert resp.status_code == 409 and source.exists() and not database.list_history()
+    from services import staging
+    database.claim_job(20, 'mux_review', 'muxing')
+    output = source / 'E01.mkv'
+    staging.register(20, output)
+    staging.commit_mux(20, dict(result_dir=str(source), selected_tracks={}, warnings=[], items=[
+        dict(output=str(output), video='E01.mkv', identity=staging.identity(output))]))
+    resp = client.post('/api/jobs/20/confirm-mux')
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
 

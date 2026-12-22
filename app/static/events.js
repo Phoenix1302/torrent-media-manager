@@ -71,22 +71,27 @@ async function handleCreateJobFromTorrent() {
 
   let cleanTitle = rawName;
   let detectedType = "movie";
+  let analysis = {};
 
   try {
-    const cleanRes = await apiRequest(`/api/clean-title?title=${encodeURIComponent(rawName)}&category=${encodeURIComponent(qbitRawCategory)}`, {}, true);
+    const cleanRes = await apiRequest(`/api/clean-title?title=${encodeURIComponent(rawName)}&category=${encodeURIComponent(qbitRawCategory)}&torrent_hash=${encodeURIComponent(hash)}`, {}, true);
     if (cleanRes.status === "ok") {
+      analysis = cleanRes;
       qbitMappedType = cleanRes.category_type;
       cleanTitle = cleanRes.cleaned_title || cleanTitle;
       detectedType = cleanRes.recommended_media_type || "movie";
     }
-  } catch (_) {}
+  } catch (_) {
+    Toast.warn('Не удалось проверить файлы. Повторите создание задачи после подключения qBittorrent.');
+    return;
+  }
 
   // Interactive modal with category selector pre-selected from qBittorrent category!
   const userChoice = await Modal.createJob({
     cleanTitle: cleanTitle,
     qbitCategory: qbitMappedType,
     detectedCategory: detectedType,
-    hash: hash
+    hash: hash, analysis
   });
 
   if (!userChoice) return;
@@ -96,12 +101,17 @@ async function handleCreateJobFromTorrent() {
   fd.append("media_type", userChoice.mediaType);
   fd.append("title", userChoice.title || cleanTitle);
   fd.append("plex_title", userChoice.title || cleanTitle);
-  fd.append("year", "");
-  fd.append("season", 1);
-  fd.append("episode", 1);
-  fd.append("start_episode", 1);
+  fd.append("year", userChoice.year);
+  fd.append('year_source', userChoice.year === analysis.year ? analysis.year_source || '' : 'manual');
+  fd.append('season_year', analysis.season_year || '');
+  fd.append('edition_year', analysis.edition_year || '');
+  fd.append('media_format', userChoice.format);
+  fd.append("season", userChoice.season);
+  fd.append("episode", userChoice.episode);
+  fd.append("start_episode", userChoice.episode);
+  fd.append('number_locks', userChoice.locks);
   fd.append("episode_title", "");
-  fd.append("season_pack", false);
+  fd.append("season_pack", userChoice.pack);
   fd.append('review_required', userChoice.review);
 
   const res = await apiRequest("/api/jobs", { method: "POST", body: fd });
@@ -182,7 +192,8 @@ function renderHistory() {
       normal: '<span class="badge badge-ok">Normal</span>'
     };
 
-    const seasonText = h.media_type === "tv" || h.media_type === "anime"
+    const episodic = h.details?.media_format ? h.details.media_format === 'tv' : ['tv', 'anime'].includes(h.media_type);
+    const seasonText = episodic
       ? `S${String(h.season ?? 1).padStart(2, "0")}E${String(h.episode ?? 1).padStart(2, "0")}`
       : "—";
 

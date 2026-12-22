@@ -14,7 +14,11 @@ echo 'original db' > data/test.db
 echo "PUID=$(id -u)" > .env
 echo "PGID=$(id -g)" >> .env
 unit=$TMM_UNITS/torrent-media-manager.container
-sed 's/:v1.2.2/:v1.2.1/' systemd/torrent-media-manager.container > "$unit"
+sed 's/:v1.3.2/:v1.2.1/' systemd/torrent-media-manager.container > "$unit"
+cat > "$root/bin/findmnt" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${OFFLINE:-} ]]; then echo /; else echo "$3"; fi
+EOF
 cat > "$root/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$TMM_HOME/service.log"
@@ -24,6 +28,7 @@ cat > "$root/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 version=$(sed -n 's/^Image=.*:v//p' "$TMM_UNITS/torrent-media-manager.container")
 if [[ ${BAD_HEALTH:-} == "$version" ]]; then version=broken; fi
+if [[ $* == *health/ready* && ${NOT_READY:-} == "$version" ]]; then exit 22; fi
 echo "{\"status\":\"ok\",\"version\":\"$version\"}"
 EOF
 chmod +x "$root/bin/"*
@@ -41,12 +46,15 @@ mv "$root/media" "$root/offline"
 if bash deploy.sh install; then exit 1; fi
 test ! -e service.log
 mv "$root/offline" "$root/media"
-if BAD_HEALTH=1.2.2 bash deploy.sh install; then exit 1; fi
+if OFFLINE=1 bash deploy.sh install; then exit 1; fi
+test ! -e service.log
+if BAD_HEALTH=1.3.2 bash deploy.sh install; then exit 1; fi
+if NOT_READY=1.3.2 bash deploy.sh install; then exit 1; fi
 grep -q ':v1.2.1' "$unit"
 grep -q 'original db' data/test.db
 bash deploy.sh update
 test "$(git rev-parse HEAD)" = "$(git -C "$root/next" rev-parse HEAD)"
-grep -q ':v1.2.2' "$unit"
+grep -q ':v1.3.2' "$unit"
 echo 'changed' > data/test.db
 echo TEST=changed >> .env
 bash deploy.sh rollback

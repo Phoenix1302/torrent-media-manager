@@ -9,10 +9,15 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 import database as db
 import qbit
+from services.categories import media_format
+from services.recognition import recognize
 from config import AUTO_IMPORT_INTERVAL_SECONDS, STAGING_PATH
-from importer import cleanup_path, resolve_download_path, same_contents
+from importer import resolve_download_path, same_contents
+from contextlib import closing
+import time
+from services import staging
 from media_inspector import scan_release_tracks
-from media_scan import collect_files, scan_release
+from media_scan import collect_files, scan_release, is_extra, VIDEO_EXTENSIONS
 from services import import_manager
 from space_manager import (
     MediaSpaceError,
@@ -99,27 +104,33 @@ def prepare_stage(job, torrent, sources):
     stage = build_staging_path(job, torrent)
     required = sum(src.stat().st_size for src, _ in sources)
     with reserve_media(stage.parent, required):
-        db.set_job_status_by_id(job["id"], "staging")
         # A retry must never merge files from two different attempts.
         stage = Path(mkdtemp(prefix=stage.name + "_", dir=stage.parent))
+        with closing(db.get_conn()) as conn, conn:
+            conn.execute("""UPDATE import_jobs SET status='copying_stage', resume_status='copying_stage',
+                         staging_path=? WHERE id=?""", (str(stage), job['id']))
         try:
             for src, rel in sources:
                 target = stage / rel
                 target.parent.mkdir(exist_ok=True, parents=True)
+                if target.exists():
+                    raise ValueError(f'Повтор пути: {rel}')
                 before = src.stat()
                 shutil.copy2(src, target)
                 if not same_contents(src, target) or not import_manager.stat_equal(before, src.stat()):
                     raise OSError(f"Ошибка проверки staging: {src}")
-        except Exception:
-            cleanup_path(stage)
-            raise
+                staging.register(job['id'], target)
+        except Exception as exc:
+            raise ValueError(f'Копирование прервано. Проверьте {stage}: {exc}') from exc
+        with closing(db.get_conn()) as conn, conn:
+            conn.execute("UPDATE import_jobs SET status='staging',resume_status='waiting' WHERE id=?", (job['id'],))
     return stage
 
 
 def process_completed(job, torrent):
     jid = job["id"]
     stage = Path(job["staging_path"]) if job["staging_path"] else None
-    series = job["media_type"] in ("tv", "anime")
+    series = media_format(job['media_type'], job.get('media_format')) == 'tv'
     if stage and not stage.is_dir():
         stage = None
     if stage:
@@ -150,12 +161,16 @@ def process_completed(job, torrent):
         # Never include unrelated files in a move or a mux.
         media = collect_files(source) if source.is_dir() else {}
         known = {path for path, _ in sources}
+        unselected_bonus = job['review_required'] and source.is_dir() and any(
+            path not in known and path.suffix.lower() in VIDEO_EXTENSIONS and is_extra(path.relative_to(source))
+            for path in source.rglob('*')
+        )
         extra = any(
             path not in known
             for key in ("video_files", "audio_files", "subtitle_files")
             for path in media.get(key, [])
         )
-        if job["file_selection_required"] or extra:
+        if job["file_selection_required"] or extra or unselected_bonus:
             stage = prepare_stage(job, torrent, sources)
             source = stage
             db.set_mux_info(job["torrent_hash"], "staging", str(stage))
@@ -170,6 +185,20 @@ def process_completed(job, torrent):
     import_manager.create_plan(job, source, "selective_staging" if stage else "normal_auto_import", stage)
 
 
+def finish_metadata(job, files):
+    state = 'waiting_files' if job['file_selection_required'] else 'queued_space'
+    if not job.get('auto_recognize'):
+        db.set_job_status_by_id(job['id'], state)
+        return
+    torrent = qbit.get_torrent_by_hash(job['torrent_hash']) or {}
+    result = recognize(torrent.get('name') or job['title'], files)
+    if job['media_type'] in ('anime', 'cartoon'):
+        result['media_type'] = job['media_type']
+    if result['confidence'] != 'high' and not result['conflict']:
+        result.update(media_type=job['media_type'], media_format=job['media_format'])
+    db.finish_metadata(job, state, result)
+
+
 def process_job(job, torrent, budget):
     jid = job["id"]
     key = job["torrent_hash"]
@@ -181,7 +210,8 @@ def process_job(job, torrent, budget):
         db.retry_transient(job, "Раздача пока не найдена в qBittorrent")
         return
     if state == "metadata":
-        if not qbit.list_torrent_files_no_pause(key):
+        files = qbit.list_torrent_files_no_pause(key)
+        if not files:
             db.set_job_status_by_id(jid, state)
             return
         try:
@@ -189,11 +219,7 @@ def process_job(job, torrent, budget):
         except (RuntimeError, requests.RequestException) as exc:
             db.set_job_status_by_id(jid, "metadata", str(exc))
             return
-        if job["file_selection_required"]:
-            db.set_job_status_by_id(jid, "waiting_files")
-            return
-        # Use a new snapshot after stopping; the old one may still count this download as active.
-        db.set_job_status_by_id(jid, "queued_space")
+        finish_metadata(job, files)
         return
     if job["file_selection_required"] and not (job["file_selection_done"] and job["selected_file_ids"]):
         if state == "waiting_files" and not torrent["state"].lower().startswith(("paused", "stopped")):
@@ -213,9 +239,19 @@ def process_job(job, torrent, budget):
         return
     if state == "queued_space" and is_active_download(torrent):
         db.reserve_start(jid, 0)
+        with closing(db.get_conn()) as conn, conn:
+            conn.execute('UPDATE import_jobs SET start_attempts=0,start_after=0,attempts=0 WHERE id=?', (jid,))
         db.set_job_status_by_id(jid, "waiting")
         return
     if state == "queued_space":
+        import config
+        if job['start_after'] > time.time():
+            db.set_job_status_by_id(jid, state, 'Ожидание подтверждения запуска')
+            return
+        if job['start_attempts'] > config.JOB_RETRY_LIMIT:
+            db.reserve_start(jid, 0)
+            db.set_job_status_by_id(jid, 'error', 'qBittorrent не подтвердил запуск. Проверьте раздачу.')
+            return
         if budget[0] is None:
             db.set_job_status_by_id(jid, state, "Диск загрузок недоступен")
             return
@@ -237,7 +273,10 @@ def process_job(job, torrent, budget):
         if delta <= budget[0]:
             budget[0] -= delta
             db.reserve_start(jid, required)
-            db.set_job_status_by_id(jid, "starting")
+            delay = max(1, config.JOB_RETRY_DELAY_SECONDS) * 2 ** min(job['start_attempts'], 8)
+            with closing(db.get_conn()) as conn, conn:
+                conn.execute("""UPDATE import_jobs SET status='starting',start_attempts=start_attempts+1,
+                             start_after=? WHERE id=?""", (time.time() + delay, jid))
             qbit.start_torrent(key)
             db.set_job_status_by_id(jid, "queued_space", "Ожидание подтверждения запуска")
         else:
@@ -303,12 +342,12 @@ def run_auto_import_once():
 def stop_metadata():
     for job in db.list_jobs("metadata"):
         try:
-            if qbit.list_torrent_files_no_pause(job["torrent_hash"]):
+            files = qbit.list_torrent_files_no_pause(job['torrent_hash'])
+            if files:
                 db.claim_job(job["id"], "metadata", "checking")
                 try:
                     qbit.ensure_stopped(job["torrent_hash"])
-                    state = "waiting_files" if job["file_selection_required"] else "queued_space"
-                    db.set_job_status_by_id(job["id"], state)
+                    finish_metadata(job, files)
                 except Exception as exc:
                     db.set_job_status_by_id(job["id"], "metadata", str(exc))
         except (requests.RequestException, RuntimeError):

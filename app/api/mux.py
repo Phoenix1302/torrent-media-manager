@@ -9,7 +9,6 @@ from api.common import failure
 from database import (
     get_job_by_id,
     set_job_status_by_id,
-    update_mux_selection,
 )
 from muxer import get_mux_progress, run_mux_job_async
 from services import import_manager
@@ -131,13 +130,6 @@ async def start_mux(job_id: int, selected_tracks_json: str = Form(...)):
     expected = job["status"] if job["status"] == "mux_review" else "needs_mux"
     await asyncio.to_thread(db.claim_job, job_id, expected, "muxing")
     try:
-        await asyncio.to_thread(
-            update_mux_selection,
-            job_id=job_id,
-            status="muxing",
-            selected_tracks=tracks,
-            mux_result_path=job.get("mux_result_path") or "",
-        )
         task = asyncio.create_task(
             run_mux_job_async(
                 job_id=job_id,

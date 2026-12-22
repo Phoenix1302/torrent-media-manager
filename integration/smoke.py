@@ -63,6 +63,26 @@ def check_ui_responses(browser):
             renderMuxTracks(101);
             if (document.querySelector('#muxMapping select').value !== 'E01.srt') return 'lost mux mapping';
             delete State.muxTrackDrafts[101];
+            State.addMode = 'magnet';
+            $('magnetInput').value = 'magnet:?xt=urn:btih:' + 'a'.repeat(40);
+            let name = 'Old', sent = false;
+            window.fetch = async url => {
+                if (!url.includes('analyze')) sent = true;
+                return Response.json({...data,cleaned_query:name,year:'2021',year_source:'tmdb',tmdb_id:2,
+                    results:[{title:'Undated', year:'', id:3, media_type:'movie'}]});
+            };
+            await handleAnalyze();
+            name = $('manualQuery').value = 'New';
+            await handleAnalyze();
+            if ($('plexTitle').value !== 'New') return 'first query retained previous title';
+            selectTmdbCard(0);
+            if ($('year').value || State.dates.tmdb_id !== 3) return 'inherited stale year';
+            $('magnetInput').value += '&dn=Other';
+            await handleAddTorrent(false);
+            if (sent) return 'stale magnet submitted';
+            $('magnetInput').dispatchEvent(new Event('input', {bubbles:true}));
+            if ($('plexTitle').value || State.dates.tmdb_id || State.selectedTmdbItem) return 'stale magnet state';
+            resetAddForm();
             return 'ok';
         }
         exercise().finally(() => { window.fetch = original; }).then(done, e => done(String(e)));
@@ -108,6 +128,32 @@ def test_release(folder):
             assert element("mediaType").get_attribute("value") == "movie"
             assert "TMDB_API_KEY" in element("postersGrid").text
             check_ui_responses(browser)
+            element('manualQuery').send_keys('Дюна (1984) [Ремастер 2021]')
+            element('btnAnalyze').click()
+            wait.until(lambda b: element('year').get_attribute('value') == '1984')
+            assert '2021' in element('yearHint').text
+            element('year').clear()
+            element('year').send_keys('20O1')
+            assert not browser.execute_script("return $('year').checkValidity()")
+            element('year').clear()
+            element('year').send_keys('1985')
+            element('btnAnalyze').click()
+            wait.until(lambda b: element('btnAnalyze').is_enabled())
+            assert element('year').get_attribute('value') == '1985'
+            browser.execute_script('resetAddForm()')
+            print('Chromium: premiere, remaster, invalid year and manual correction OK', flush=True)
+            element('manualQuery').send_keys('Смешарики_S02E04_720p')
+            element('btnAnalyze').click()
+            wait.until(lambda b: element('mediaType').get_attribute('value') == 'cartoon')
+            assert element('mediaFormat').get_attribute('value') == 'tv'
+            assert element('season').get_attribute('value') == '2'
+            assert element('episode').get_attribute('value') == '4'
+            Select(element('mediaFormat')).select_by_value('movie')
+            element('btnAnalyze').click()
+            wait.until(lambda b: element('btnAnalyze').is_enabled())
+            assert not element('episodeFields').is_displayed()
+            browser.execute_script('resetAddForm()')
+            print('Chromium: animated series and manual format lock OK', flush=True)
             element("btnModeFile").click()
             element("torrentFileInput").send_keys(str(torrent))
             Select(element("mediaType")).select_by_value("tv")

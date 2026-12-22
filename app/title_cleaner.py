@@ -7,6 +7,7 @@ Handles compound release titles separated by '/', '|', '—', extracts title can
 from __future__ import annotations
 
 import re
+from services.years import parse_dates
 
 
 class CandidateList(list):
@@ -137,12 +138,17 @@ def classify_language(text: str) -> str:
         if w.endswith(('tion', 'sion', 'ment', 'ness', 'able', 'ible', 'ing', 'ed', 'est', 'er', 'ly', 'th')):
             english_score += 2
 
-    return "romaji" if romaji_score > english_score else "english"
+    distinctive = [w for w in words if len(w) >= 4 and w in ROMAJI_KEYWORDS]
+    return "romaji" if distinctive and romaji_score > english_score else "english"
+
+
+def release_year(text: str) -> str:
+    return parse_dates(text).year
 
 
 def clean_segment(segment: str) -> str:
     """Cleans tags, bracketed metadata, and release tokens from a single title segment."""
-    val = segment.strip()
+    val = parse_dates(segment).title
     if not val:
         return ""
 
@@ -183,6 +189,7 @@ def clean_segment(segment: str) -> str:
         '', val, flags=re.IGNORECASE
     )
 
+    val = re.sub(r'(?i)\s*[\[(](?:(?:сезон|season)\s*:?\s*\d+|\d+\s*сезон)[^\])]*[\])]', '', val)
     # Remove year & genre bracket blocks e.g. [2014, приключения, ...]
     val = re.sub(r'\s*[\(\[](?:19|20)\d{2}(?:[^\s\]\)]*)?(?:,[^\]\)]+)?[\)\]]', '', val)
 
@@ -195,20 +202,18 @@ def clean_segment(segment: str) -> str:
             break
 
     # 4. If string contains dots or underscores instead of spaces, convert
-    if "." in val and " " not in val:
-        val = val.replace(".", " ")
-    val = val.replace("_", " ")
+    val = re.sub(r'(?<=\w)\.(?=\w)', ' ', val.replace('_', ' '))
+    val = re.sub(r'(?i)\s+(?:\d+\s*сезон|(?:season|сезон|серия)\s*:?\s*\d+|\d+\s*[-–]\s*\d+\s*сери[ияй])\b.*', '', val)
+    val = re.sub(r'(?i)\s+\d{1,3}\s+серия\b.*', '', val)
 
     # 5. Clean out trailing scene release tokens, season/episode tokens, and trailing years
     words = val.split()
     cleaned_words = []
     for w in words:
         clean_w = w.lower().strip("[](){}.,;:_-")
-        if clean_w in RELEASE_TOKENS:
+        if cleaned_words and clean_w in RELEASE_TOKENS | {'disney+', 'bdremux', 'amzn', 'netflix', 'coldfilm', 'mkv', 'avi', 'mp4'}:
             break
-        if re.fullmatch(r"(19|20)\d{2}", clean_w):
-            break
-        if re.fullmatch(r"s\d+(?:e\d+.*)?|e\d+(?:-e?\d+)?|ep\d+", clean_w):
+        if re.fullmatch(r"s\d+(?:e\d+.*?|-s?\d+)?|e\d+(?:-e?\d+)?|ep\d+|\d{1,2}x\d{1,4}", clean_w):
             break
         cleaned_words.append(w)
 
@@ -224,7 +229,7 @@ def clean_segment(segment: str) -> str:
 
 def split_compound_title(raw_name: str) -> list[str]:
     """Splits compound title on '/', '|', '—', '–' while avoiding splitting titles with internal slashes."""
-    text = raw_name.strip()
+    text = re.sub(r'(?<=\d)\s*[–—]\s*(?=\d)', '-', raw_name.strip())
 
     # Delimiters:
     # 1. Pipe: |
@@ -233,6 +238,8 @@ def split_compound_title(raw_name: str) -> list[str]:
     # 4. Slash between Cyrillic and Latin: (?<=[а-яА-ЯёЁ])/(?=[a-zA-Z]) or vice versa
     pattern = r'(?:\s*\|\s*|\s*[—–]\s*|\s+/\s*|\s*/\s+|(?<=[а-яА-ЯёЁ])/(?=[a-zA-Z])|(?<=[a-zA-Z])/(?=[а-яА-ЯёЁ]))'
     parts = re.split(pattern, text)
+    if len(parts) == 2 and re.search('[—–]', text) and classify_language(parts[0]) == classify_language(parts[1]):
+        parts = [text]
 
     # Check for spaced dash splitting if not split yet
     if len(parts) == 1 and " - " in parts[0]:
@@ -259,7 +266,7 @@ def extract_title_candidates(raw_name: str) -> CandidateList:
 
     for part in raw_parts:
         c = clean_segment(part)
-        if c and c.lower() not in seen and len(c) > 1:
+        if c and c.lower() not in seen:
             cleaned_parts.append(c)
             seen.add(c.lower())
 
@@ -314,106 +321,13 @@ def extract_title_candidates(raw_name: str) -> CandidateList:
 
 def recommend_media_type(raw_name: str, candidates: list[str] | None = None) -> MediaRecommendation:
     """Heuristic recommendation of media type: 'films', 'serials', 'anime', 'mults'."""
-    lower_raw = raw_name.lower()
     cand_list = candidates or extract_title_candidates(raw_name)
 
-    # 1. Anime Detection
-    anime_tracker_groups = [
-        "anilibria", "anidub", "shiza project", "shiza", "animevost",
-        "studio band", "anistar", "yummyanime", "sovet romantica",
-        "subsplease", "horriblesubs", "judas", "eraiv-raws", "tokyo mx",
-    ]
-    anime_tags = [
-        "(тв)", "[tv]", "(tv)", "(тв-1)", "(тв-2)", "(tv-1)", "(tv-2)",
-        "(ova)", "[ova]", "(ona)", "[ona]", "(oad)", "[oad]",
-    ]
-    anime_keywords = [
-        "аниме", "anime", "manga", "манга", "ранобэ", "light novel",
-        "gekijouban", "shoujo", "shounen", "isekai",
-    ]
-
-    has_anime_group = any(g in lower_raw for g in anime_tracker_groups)
-    has_anime_tag = any(t in lower_raw for t in anime_tags)
-    has_anime_kw = any(k in lower_raw for k in anime_keywords)
-    has_romaji = bool(getattr(cand_list, "romaji", None)) or any(classify_language(c) == "romaji" for c in cand_list)
-
-    if has_anime_group or has_anime_tag or has_anime_kw or has_romaji:
-        reasons = []
-        if has_anime_group:
-            matched_g = [g for g in anime_tracker_groups if g in lower_raw]
-            reasons.append(f"аниме-группа '{matched_g[0]}'")
-        if has_anime_tag:
-            matched_t = [t for t in anime_tags if t in lower_raw]
-            reasons.append(f"тег '{matched_t[0]}'")
-        if has_anime_kw:
-            matched_k = [k for k in anime_keywords if k in lower_raw]
-            reasons.append(f"ключевое слово '{matched_k[0]}'")
-        if has_romaji:
-            rom_title = getattr(cand_list, "romaji", "") or "Romaji"
-            reasons.append(f"ромадзи/оригинальное название '{rom_title}'")
-
-        return MediaRecommendation(
-            category="anime",
-            reason=f"Определено как аниме ({', '.join(reasons)})",
-            media_type="anime",
-        )
-
-    # 2. Cartoon / Mults Detection
-    cartoon_keywords = [
-        "мультфильм", "мультсериал", "мультик", "анимация", "анимационный",
-        "мультипликационный", "cartoon", "disney", "pixar", "dreamworks",
-        "nickelodeon", "cartoon network", "looney tunes", "смешарики",
-        "три богатыря", "лунтик", "маша и медведь", "animation",
-    ]
-    matched_cartoons = [k for k in cartoon_keywords if k in lower_raw]
-    if matched_cartoons:
-        return MediaRecommendation(
-            category="mults",
-            reason=f"Определено как мультфильм/анимация (найдено: '{matched_cartoons[0]}')",
-            media_type="cartoon",
-        )
-
-    # 3. TV Series / Serials Detection
-    tv_groups = [
-        "lostfilm", "newstudio", "alexfilm", "hdrezka", "кубик в кубе",
-        "good people", "baibako", "coldfilm", "jaskier",
-    ]
-    tv_keywords = ["сериал", "мини-сериал", "tv series", "tv show"]
-    has_tv_group = any(g in lower_raw for g in tv_groups)
-    has_tv_kw = any(k in lower_raw for k in tv_keywords)
-
-    has_season_pattern = bool(re.search(
-        r'(?:\[(?:\d+-)?\d+\s*из\s*\d+|\bсезон\s*\d+|\bseason\s*\d+|\bs\d{1,2}(?:e\d{1,2})?|\bсери[ияй]\s*\d+|\bэпизод\w*\s*\d+)',
-        lower_raw
-    ))
-
-    if has_tv_group or has_tv_kw or has_season_pattern:
-        reasons = []
-        if has_tv_group:
-            matched_g = [g for g in tv_groups if g in lower_raw]
-            reasons.append(f"релиз-группа '{matched_g[0]}'")
-        if has_tv_kw:
-            matched_k = [k for k in tv_keywords if k in lower_raw]
-            reasons.append(f"ключевое слово '{matched_k[0]}'")
-        if has_season_pattern:
-            reasons.append("паттерн сезона/серий")
-
-        return MediaRecommendation(
-            category="serials",
-            reason=f"Определено как сериал ({', '.join(reasons)})",
-            media_type="tv",
-        )
-
-    # 4. Movie / Films Detection (Default)
-    movie_keywords = ["фильм", "х/ф", "movie", "cinema", "полнометражный"]
-    matched_movie = [k for k in movie_keywords if k in lower_raw]
-    reason = f"найдено '{matched_movie[0]}'" if matched_movie else "полнометражный релиз без признаков сериала или анимации"
-
-    return MediaRecommendation(
-        category="films",
-        reason=f"Определено как фильм ({reason})",
-        media_type="movie",
-    )
+    from services.categories import get_category_for_media_type
+    from services.recognition import recognize
+    result = recognize(raw_name, candidates=cand_list)
+    kind = result['media_type']
+    return MediaRecommendation(get_category_for_media_type(kind), ', '.join(result['reasons']), kind)
 
 
 def clean_release_title(raw_name: str) -> str:
