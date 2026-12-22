@@ -1,0 +1,5 @@
+FROM localhost/tmm-check:1.2.2
+USER 0
+RUN apt-get update -qq && apt-get install -y --no-install-recommends qbittorrent-nox nodejs git chromium chromium-driver >/dev/null && pip install -q selenium==4.55.0
+ENV HOME=/tmp/test-user
+USER 1000:1000

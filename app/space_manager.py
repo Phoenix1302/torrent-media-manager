@@ -1,17 +1,17 @@
-import shutil
 import math
+import shutil
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+import config
 from config import (
     DOWNLOAD_DISK_PATH,
     MIN_FREE_DLC_SPACE_BYTES,
     QBIT_PREALLOCATE_DISK_SPACE,
 )
-from qbit import list_torrents, list_torrent_files_no_pause
-
+from qbit import list_torrent_files_no_pause, list_torrents
 
 ACTIVE_DOWNLOAD_STATES = {
     "downloading",
@@ -42,12 +42,10 @@ def get_torrent_remaining_bytes(torrent: dict):
     if torrent.get('amount_left') is not None:
         return max(0, int(torrent['amount_left']))
     total = int(torrent.get('size') or torrent.get('total_size') or 0)
-    downloaded = int(torrent.get("downloaded") or 0)
-
     if total <= 0:
-        return 0
-
-    return max(total - downloaded, 0)
+        return None
+    # Lifetime traffic can include re-downloads and is not a completion counter.
+    return max(0, math.ceil(total * (1 - float(torrent.get('progress_raw') or 0))))
 
 
 def is_active_download(torrent: dict):
@@ -60,14 +58,34 @@ def is_active_download(torrent: dict):
     return state in ACTIVE_DOWNLOAD_STATES
 
 
-def get_active_reserved_bytes(exclude_hash="", torrents=None):
-    """
-    Возвращает условно зарезервированный активными загрузками объём.
+def additional_bytes(torrent, remaining, files=None):
+    """Credit only physical blocks on the measured device, never apparent file size."""
+    if not QBIT_PREALLOCATE_DISK_SPACE or not remaining:
+        return remaining
+    root = torrent.get('download_path') or torrent.get('save_path')
+    if not root:
+        return remaining
+    try:
+        device = Path(DOWNLOAD_DISK_PATH).stat().st_dev
+        if files is None:
+            files = [f for f in list_torrent_files_no_pause(torrent['hash']) if f['selected']]
+        missing = 0
+        if sum(item['size'] for item in files) < remaining:
+            return remaining
+        for item in files:
+            path = Path(root) / item['name']
+            if not path.exists():
+                path = path.with_name(path.name + '.!qB')
+            st = path.stat()
+            if st.st_dev != device or path.is_symlink():
+                return remaining
+            missing += max(0, item['size'] - st.st_blocks * 512)
+        return min(remaining, missing) if files else remaining
+    except (OSError, RuntimeError, KeyError):
+        return remaining
 
-    Если в qBittorrent включён preallocation, это значение НЕ нужно вычитать
-    из свободного места: диск уже уменьшился на заранее выделенные файлы.
-    Но детали оставляем для debug/API.
-    """
+
+def get_active_reserved_bytes(exclude_hash='', torrents=None):
     total_reserved = 0
     details = []
 
@@ -82,10 +100,10 @@ def get_active_reserved_bytes(exclude_hash="", torrents=None):
 
         remaining = get_torrent_remaining_bytes(torrent)
 
-        if remaining <= 0:
+        if not remaining:
             continue
 
-        total_reserved += remaining
+        total_reserved += additional_bytes(torrent, remaining)
         details.append(
             {
                 "hash": torrent_hash,
@@ -102,25 +120,10 @@ def get_active_reserved_bytes(exclude_hash="", torrents=None):
 
 
 def get_available_download_bytes(exclude_hash="", torrents=None):
-    """
-    Считает доступное место для запуска следующей загрузки.
-
-    QBIT_PREALLOCATE_DISK_SPACE=true:
-      qBittorrent уже заранее занял место под активные загрузки,
-      поэтому считаем только free - reserve.
-
-    QBIT_PREALLOCATE_DISK_SPACE=false:
-      активные загрузки ещё не заняли весь будущий объём,
-      поэтому дополнительно вычитаем remaining активных торрентов.
-    """
     usage = get_download_disk_usage()
     active = get_active_reserved_bytes(exclude_hash, torrents)
 
-    if QBIT_PREALLOCATE_DISK_SPACE:
-        active_reserved_used_in_formula = 0
-    else:
-        active_reserved_used_in_formula = active["reserved"]
-
+    active_reserved_used_in_formula = active['reserved']
     available = usage["free"] - usage["reserve"] - active_reserved_used_in_formula
 
     return {
@@ -137,9 +140,18 @@ def get_available_download_bytes(exclude_hash="", torrents=None):
     }
 
 
+def validate_selection(files, selected_file_ids):
+    selected_set = set(selected_file_ids)
+    if len({f['index'] for f in files}) != len(files) or len(selected_set) != len(selected_file_ids):
+        raise ValueError('Повтор индекса файла. Повторите выбор.')
+    if {f['index'] for f in files if f['selected']} != selected_set:
+        raise ValueError('Приоритеты файлов изменились в qBittorrent. Повторите выбор.')
+
+
 def calculate_selected_files_size(torrent_hash: str, selected_file_ids: list[int]):
     selected_set = {int(item) for item in selected_file_ids}
     files = list_torrent_files_no_pause(torrent_hash)
+    validate_selection(files, selected_file_ids)
 
     total_size = 0
     matched_ids = []
@@ -153,11 +165,10 @@ def calculate_selected_files_size(torrent_hash: str, selected_file_ids: list[int
         total_size += math.ceil(int(item['size']) * (1 - float(item.get('progress_raw', 0))))
         matched_ids.append(file_id)
 
-    if set(matched_ids) != selected_set:
-        raise ValueError('Не все файлы найдены в раздаче')
     return {
         "size": total_size,
         "matched_ids": matched_ids,
+        "files": [f for f in files if f["index"] in selected_set],
         "total_files": len(files),
     }
 
@@ -172,12 +183,13 @@ def get_job_required_download_bytes(job: dict, torrent: dict | None = None):
             selected_file_ids=[int(item) for item in selected_file_ids],
         )
 
-        return selected["size"]
+        return additional_bytes(torrent or {}, selected['size'], selected['files'])
 
     if torrent:
-        return get_torrent_remaining_bytes(torrent)
+        remaining = get_torrent_remaining_bytes(torrent)
+        return additional_bytes(torrent, remaining) if remaining is not None else None
 
-    return 0
+    return None
 
 
 class MediaSpaceError(RuntimeError):
@@ -188,14 +200,29 @@ _reservations = defaultdict(int)
 _lock = Lock()
 
 
+def media_root(folder):
+    root = Path(folder)
+    while not root.exists() and root.parent != root:
+        root = root.parent
+    if root in (Path('/'),Path('/mnt'),Path('/mnt/main_data')) or not root.is_dir():
+        raise MediaSpaceError(f'Диск недоступен: {folder}')
+    return root
+
+
+def check_media(folder, size):
+    root = media_root(folder)
+    device = root.stat().st_dev
+    if _reservations[device] + size + config.MIN_FREE_MEDIA_SPACE_BYTES > shutil.disk_usage(root).free:
+        raise MediaSpaceError(f'Недостаточно места: {root}, требуется {size} байт')
+
+
 @contextmanager
 def reserve_media(folder, size):
-    root = Path(folder)
-    root.mkdir(parents=True, exist_ok=True)
+    root = media_root(folder)
     device = root.stat().st_dev
     with _lock:
-        if _reservations[device] + size > shutil.disk_usage(root).free:
-            raise MediaSpaceError(f'Недостаточно места: {root}, требуется {size} байт')
+        check_media(root, size)
+        Path(folder).mkdir(parents=True, exist_ok=True)
         _reservations[device] += size
     try:
         yield

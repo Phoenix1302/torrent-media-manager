@@ -59,7 +59,7 @@ def test_sqlite_wal_mode_and_pragmas(tmp_path, monkeypatch):
     conn.close()
 
     assert str(journal_mode).lower() == "wal"
-    assert int(synchronous) == 1  # 1 == NORMAL in SQLite
+    assert int(synchronous) == 2  # FULL: durable commits before unlinking a source
 
 
 def test_import_history_crud(tmp_path, monkeypatch):
@@ -233,7 +233,7 @@ async def test_api_analyze_with_torrent_file(monkeypatch):
     async def fake_search(query, tmdb_type):
         return [{"id": 603, "title": "The Matrix", "release_date": "1999-03-30"}]
 
-    monkeypatch.setattr(main, "search_tmdb", fake_search)
+    monkeypatch.setattr(main.downloads, "search_tmdb", fake_search)
 
     client = TestClient(main.app)
     files = {
@@ -321,12 +321,12 @@ def test_api_add_with_torrent_file(monkeypatch):
 
     mock_add_qbit = MagicMock(return_value={"status": "ok", "message": "Success"})
     mock_upsert = MagicMock(return_value=1)
-    monkeypatch.setattr(main, 'get_torrent_by_hash', lambda key: None)
-    monkeypatch.setattr(main, 'set_job_status_by_id', MagicMock())
+    monkeypatch.setattr(main.downloads, 'get_torrent_by_hash', lambda key: None)
+    monkeypatch.setattr(main.downloads, 'set_job_status_by_id', MagicMock())
     monkeypatch.setattr(main.watcher, 'run_auto_import_once', lambda: None)
 
-    monkeypatch.setattr(main, "add_torrent_file", mock_add_qbit)
-    monkeypatch.setattr(main, "upsert_job", mock_upsert)
+    monkeypatch.setattr(main.downloads, "add_torrent_file", mock_add_qbit)
+    monkeypatch.setattr(main.downloads, "upsert_job", mock_upsert)
 
     client = TestClient(main.app)
     files = {
@@ -362,12 +362,12 @@ def test_api_add_selective_with_torrent_file(monkeypatch):
 
     mock_add_qbit = MagicMock(return_value={"status": "ok", "message": "Success", "stopped": True})
     mock_upsert = MagicMock(return_value=1)
-    monkeypatch.setattr(main, 'get_torrent_by_hash', lambda key: None)
-    monkeypatch.setattr(main, 'set_job_status_by_id', MagicMock())
+    monkeypatch.setattr(main.downloads, 'get_torrent_by_hash', lambda key: None)
+    monkeypatch.setattr(main.downloads, 'set_job_status_by_id', MagicMock())
     monkeypatch.setattr(main.watcher, 'run_auto_import_once', lambda: None)
 
-    monkeypatch.setattr(main, "add_torrent_file", mock_add_qbit)
-    monkeypatch.setattr(main, "upsert_job", mock_upsert)
+    monkeypatch.setattr(main.downloads, "add_torrent_file", mock_add_qbit)
+    monkeypatch.setattr(main.downloads, "upsert_job", mock_upsert)
 
     client = TestClient(main.app)
     files = {
@@ -421,10 +421,10 @@ def test_api_add_validation_errors():
 # --- 5. Server-Sent Events (SSE) /api/events Tests ---
 
 def test_sse_events_snapshot(monkeypatch):
-    monkeypatch.setattr(main, "list_torrents", lambda: [{"hash": "abc", "name": "Tor 1", "progress": 85.0}])
-    monkeypatch.setattr(main, "list_jobs", lambda: [{"id": 1, "title": "Job 1", "status": "waiting"}])
-    monkeypatch.setattr(main.progress_tracker, "get_all_active", lambda: {1: {"job_id": 1, "overall_percent": 42.0}})
-    monkeypatch.setattr(main, "disk", lambda: {"status": "ok", "total": 1000, "used": 400, "free": 600})
+    monkeypatch.setattr(main.events, "list_torrents", lambda: [{"hash": "abc", "name": "Tor 1", "progress": 85.0}])
+    monkeypatch.setattr(main.events, "list_jobs", lambda: [{"id": 1, "title": "Job 1", "status": "waiting"}])
+    monkeypatch.setattr(main.events.progress_tracker, "get_all_active", lambda: {1: {"job_id": 1, "overall_percent": 42.0}})
+    monkeypatch.setattr(main.events, "disk", lambda: {"status": "ok", "total": 1000, "used": 400, "free": 600})
 
     client = TestClient(main.app)
     with client.stream("GET", "/api/events?once=true") as response:
@@ -479,8 +479,17 @@ def test_history_recorded_on_skip_mux(monkeypatch, tmp_path):
     with database.get_conn() as conn:
         conn.execute("UPDATE import_jobs SET id=?, staging_path=?, status=?", (10,fake_job['staging_path'],'needs_mux'))
     conn.close()
-    monkeypatch.setattr(main, "import_from_path", lambda **kw: {"imported": 1})
-    monkeypatch.setattr(main.watcher, "cleanup_path", lambda p: {"cleaned": True})
+    import config
+    import importer
+    monkeypatch.setattr(config, 'STAGING_PATH', str(tmp_path))
+    monkeypatch.setattr(importer, 'MOVIES_PATH', str(tmp_path / 'library'))
+    stage = tmp_path / fake_job['staging_path']
+    source = stage
+    source.mkdir(parents=True)
+    (source / 'E01.mkv').write_bytes(b'video')
+    previous = stage / 'Result' / 'old'
+    previous.mkdir(parents=True)
+    (previous / 'E01.mkv').write_bytes(b'previous output')
 
     client = TestClient(main.app)
     resp = client.post("/api/jobs/10/skip-mux")
@@ -491,6 +500,7 @@ def test_history_recorded_on_skip_mux(monkeypatch, tmp_path):
     assert len(history) == 1
     assert history[0]["torrent_hash"] == "skip_mux_hash_123"
     assert history[0]["details"]["mode"] == "skip_mux"
+    assert (tmp_path / 'library' / 'Skip Mux Movie.mkv').read_bytes() == b'video'
 
 
 def test_history_recorded_on_confirm_mux(monkeypatch, tmp_path):
@@ -517,8 +527,14 @@ def test_history_recorded_on_confirm_mux(monkeypatch, tmp_path):
     with database.get_conn() as conn:
         conn.execute("UPDATE import_jobs SET id=?, staging_path=?, status=?", (20,fake_job['staging_path'],'mux_review'))
     conn.close()
-    monkeypatch.setattr(main, "import_from_staging_result", lambda **kw: {"imported": 1})
-    monkeypatch.setattr(main.watcher, "cleanup_path", lambda p: {"cleaned": True})
+    import config
+    import importer
+    monkeypatch.setattr(config, 'STAGING_PATH', str(tmp_path))
+    monkeypatch.setattr(importer, 'TV_PATH', str(tmp_path / 'library'))
+    stage = tmp_path / fake_job['staging_path']
+    source = stage / 'Result'
+    source.mkdir(parents=True)
+    (source / 'E01.mkv').write_bytes(b'video')
 
     client = TestClient(main.app)
     resp = client.post("/api/jobs/20/confirm-mux")

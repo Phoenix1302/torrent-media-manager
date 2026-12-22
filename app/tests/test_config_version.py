@@ -15,7 +15,7 @@ class TestConfigVersion(unittest.TestCase):
         import main
         self.assertRegex(config.APP_VERSION, r'^\d+\.\d+\.\d+$')
         self.assertEqual(main.app.version, config.APP_VERSION)
-        self.assertEqual(main.health()['version'], config.APP_VERSION)
+        self.assertEqual(main.health.health()['version'], config.APP_VERSION)
 
     def test_user_and_permission_configs(self):
         self.assertTrue(hasattr(config, "PUID"))

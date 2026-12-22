@@ -44,6 +44,13 @@ function renderJobs() {
   }
 
   const statusBadges = {
+    adding: {class:'badge-info',label:'Добавление раздачи'},
+    selecting: {class:'badge-info',label:'Проверка выбора'},
+    checking: {class:'badge-info',label:'Проверка раздачи'},
+    starting: {class:'badge-info',label:'Запуск загрузки'},
+    retry_pending: {class:'badge-warn',label:'Ожидает повтора'},
+    resume_import: {class:'badge-info',label:'Продолжение импорта'},
+    import_review: {class:'badge-warn',label:'Проверка назначений'},
     metadata: { class: 'badge-info', label: 'Получение метаданных' },
     queued_media: { class: 'badge-warn', label: 'Ожидание места в медиатеке' },
     waiting: { class: "badge-info", label: "⏳ Ожидание" },
@@ -61,7 +68,7 @@ function renderJobs() {
   root.innerHTML = filtered.map(job => {
     const badge = statusBadges[job.status] || { class: "badge", label: job.status };
     const title = escapeHtml(job.plex_title || job.title);
-    const hashSnippet = (job.torrent_hash || "").slice(0, 8);
+    const hashSnippet = escapeHtml((job.torrent_hash || "").slice(0, 8));
 
     return `
       <div class="job-card" data-job-id="${job.id}">
@@ -86,10 +93,53 @@ function renderJobs() {
 
         ${job.error ? `<div style="color: var(--danger); font-size: 12px; margin-bottom: 8px;">${escapeHtml(job.error)}</div>` : ""}
 
+        ${job.progress ? `<p>${job.progress.done_files} из ${job.progress.total_files} файлов · ${formatBytes(job.progress.done_bytes)} из ${formatBytes(job.progress.total_bytes)}</p>` : ''}
+        ${job.status === 'import_review' ? `<button class="btn" onclick="openImportPlan(${job.id})">План импорта</button>` : ''}
+        ${['retry_pending','error'].includes(job.status) ? `<button class="btn" onclick="jobAction(${job.id},'retry')">Повторить</button>` : ''}
+        ${job.status === 'importing' ? `<button class="btn" onclick="jobAction(${job.id},'cancel-import')">Остановить после файла</button>` : ''}
         ${renderJobContextControls(job)}
       </div>
     `;
   }).join("");
+}
+
+async function jobAction(id, action) {
+  await apiRequest(`/api/jobs/${id}/${action}`, {method:'POST'});
+  await fetchJobs();
+}
+
+async function openImportPlan(id) {
+  const url = `/api/jobs/${id}/plan`;
+  const plan = await apiRequest(url);
+  const dlg = $('importPlan');
+  dlg.innerHTML = `<h3>План импорта · до ${formatBytes(plan.required_bytes)}</h3>
+    <table><thead><tr><th>Включить</th><th>Исходник</th><th>Сезон</th><th>Серия</th><th>Название</th><th>Назначение</th></tr></thead>
+    <tbody>${plan.items.map(i => `<tr>
+      <td><input type="checkbox" ${i.included ? 'checked' : ''}></td><td>${escapeHtml(i.source)}</td>
+      <td><input type="number" min="0" value="${i.season ?? 1}" ${i.season === null ? 'disabled' : ''}></td>
+      <td><input type="number" min="0" value="${i.episode ?? 1}" ${i.season === null ? 'disabled' : ''}></td>
+      <td><input value="${escapeHtml(i.episode_title)}" placeholder="${i.season === null ? 'Название фильма' : 'Название серии'}"></td>
+      <td>${escapeHtml(i.target)} ${i.exists ? ' • уже существует' : ''}</td></tr>`).join('')}</tbody></table>
+    <p role="alert" id="planError"></p>
+    <button class="btn" id="savePlan">Сохранить и пересчитать</button>
+    <button class="btn btn-success" id="confirmPlan">Подтвердить импорт</button>
+    <button class="btn" onclick="$('importPlan').close()">Закрыть</button>`;
+  if (!dlg.open) dlg.showModal();
+  dlg.oninput = () => { $('confirmPlan').disabled = true; };
+  async function save(confirm) {
+    const items = [...dlg.querySelectorAll('tbody tr')].map(row => {
+      const [include, season, episode, title] = row.querySelectorAll('input');
+      return {included:include.checked, season:Number(season.value), episode:Number(episode.value), episode_title:title.value};
+    });
+    await apiRequest(url, {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({revision:plan.revision, items, confirm})});
+    if (!confirm) return openImportPlan(id);
+    dlg.close();
+    await fetchJobs();
+  }
+  const showError = err => { $('planError').textContent = err.message; };
+  $('savePlan').onclick = () => save(false).catch(showError);
+  $('confirmPlan').onclick = () => save(true).catch(showError);
 }
 
 function renderJobContextControls(job) {

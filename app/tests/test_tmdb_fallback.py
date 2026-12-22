@@ -1,7 +1,7 @@
 """Unit tests for TMDB multi-candidate fallback search and /api/analyze integration."""
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
@@ -88,7 +88,7 @@ def test_api_analyze_returns_candidates_and_recommendation(monkeypatch):
     async def fake_search(query, media_type, candidates=None):
         return [{"id": 61459, "title": "Parasyte", "original_title": "Parasyte"}]
 
-    monkeypatch.setattr(main, "search_tmdb", fake_search)
+    monkeypatch.setattr(main.downloads, "search_tmdb", fake_search)
 
     client = TestClient(main.app)
     magnet = (

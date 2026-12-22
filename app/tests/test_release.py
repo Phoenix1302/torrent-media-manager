@@ -17,6 +17,7 @@ import watcher
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(qbit, 'get_torrent_by_hash', lambda key: next((t for t in qbit.list_torrents() if t['hash']==key), None))
     monkeypatch.setattr(db, 'DB_PATH', str(tmp_path / 'temp.db'))
     monkeypatch.setattr(importer, 'MOVIES_PATH', str(tmp_path / 'movies'))
     monkeypatch.setattr(importer, 'TV_PATH', str(tmp_path / 'shows'))
@@ -75,7 +76,7 @@ def test_claim_once_and_history(tmp_path):
 
 def test_movie_override_and_title(monkeypatch):
     client = TestClient(main.app)
-    monkeypatch.setattr(main, 'get_torrent_by_hash', lambda key: {'category': 'serials'})
+    monkeypatch.setattr(main.downloads, 'get_torrent_by_hash', lambda key: {'category': 'serials'})
     assert client.get('/api/clean-title', params={'title': 'Movie.1080p'}).status_code == 200
     for kind in ('movie', 'tv', 'anime', 'cartoon'):
         data = dict(media_type=kind, title='Example', torrent_hash=kind)
@@ -86,7 +87,7 @@ def test_movie_override_and_title(monkeypatch):
 
 def test_remaining(monkeypatch):
     monkeypatch.setattr(space_manager, 'list_torrent_files_no_pause',
-                        lambda key: [dict(index=4, progress_raw=.9, size=1000)])
+                         lambda key: [dict(index=4, selected=True, progress_raw=.9, size=1000)])
     assert space_manager.get_job_required_download_bytes({'torrent_hash':'abc', 'selected_file_ids':[4]}) == 100
 
 
@@ -104,12 +105,15 @@ def test_selective_import(tmp_path, monkeypatch):
     db.set_file_selection_result(jid, [7])
     monkeypatch.setattr(qbit, 'list_torrents', lambda: [torrent])
     monkeypatch.setattr(qbit, 'list_torrent_files_no_pause', lambda key: [
-        dict(index=7, name='Show/single.mkv', size=5, is_downloaded=True),
-        dict(index=9, name='Show/E01.mkv', size=10, is_downloaded=True)])
+        dict(index=7, name='Show/single.mkv', size=5, is_downloaded=True, selected=True),
+        dict(index=9, name='Show/E01.mkv', size=10, is_downloaded=True, selected=False)])
     watcher.run_auto_import_once()
     assert len(db.list_history()) == 1
     assert (tmp_path / 'shows' / 'Show' / 'Season 01' / 'Show - S01E07 - Test.mkv').read_bytes() == b'movie'
     assert other.read_bytes() == b'other' and peer.read_bytes() == b'unselected'
+    monkeypatch.setattr(importer, 'WATCH_PATH', str(tmp_path))
+    with pytest.raises(FileNotFoundError):
+        importer.resolve_download_path(dict(name='E01.mkv', content_path=str(root/'missing'/'E01.mkv')))
 
 
 def test_skip_wrong_episode():

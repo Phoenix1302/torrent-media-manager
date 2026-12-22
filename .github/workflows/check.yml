@@ -8,7 +8,9 @@ jobs:
       - run: bash -n deploy.sh
       - run: for file in app/static/*.js; do node --check "$file" || exit 1; done
       - run: docker build --target test -t tmm-test -f Containerfile .
-      - run: docker run --rm --network none tmm-test ruff check --no-cache --select F821 .
+      - run: docker run --rm --network none tmm-test ruff check --no-cache --select F401,F821 .
       - run: docker run --rm --network none tmm-test
+      - run: docker run --rm --network none -v "$PWD/integration:/integration:ro" tmm-test python /integration/crash.py
       - run: docker build -t tmm -f Containerfile .
-      - run: docker run --rm --network none tmm python -c 'import main; assert main.health()["version"] == main.app.version'
+      - run: docker run --rm -i --network none tmm python - < integration/runtime.py
+      - run: bash deploy.sh check

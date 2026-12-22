@@ -1,6 +1,6 @@
 import os
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -71,3 +71,18 @@ TARGET_GID = PGID
 QBIT_UID = int(os.getenv("QBIT_UID", "1002"))
 QBIT_GID = int(os.getenv("QBIT_GID", "1003"))
 
+
+MIN_FREE_MEDIA_SPACE_GB = max(0, int(os.getenv("MIN_FREE_MEDIA_SPACE_GB", "20")))
+
+JOB_RETRY_LIMIT = max(0, int(os.getenv("JOB_RETRY_LIMIT", "3")))
+
+JOB_RETRY_DELAY_SECONDS = max(1, int(os.getenv("JOB_RETRY_DELAY_SECONDS", "60")))
+
+MUX_MAX_PARALLEL = max(1, int(os.getenv("MUX_MAX_PARALLEL", "1")))
+
+MUX_TIMEOUT_SECONDS = max(1, int(os.getenv("MUX_TIMEOUT_SECONDS", "21600")))
+
+STAGING_CLEANUP_RETRY_SECONDS = max(1, int(os.getenv("STAGING_CLEANUP_RETRY_SECONDS", "300")))
+
+SSE_INTERVAL_SECONDS = max(1, int(os.getenv("SSE_INTERVAL_SECONDS", "2")))
+MIN_FREE_MEDIA_SPACE_BYTES = MIN_FREE_MEDIA_SPACE_GB * 1024**3

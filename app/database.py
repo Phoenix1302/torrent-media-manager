@@ -1,9 +1,11 @@
 import json
-from contextlib import closing
 import sqlite3
+import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+import config
 from config import DB_PATH
 
 
@@ -12,7 +14,7 @@ def get_conn():
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA synchronous=FULL;")
     return conn
 
 
@@ -28,6 +30,10 @@ def add_column_if_missing(conn, table_name: str, column_name: str, column_sql: s
 
 def init_db():
     conn = get_conn()
+    if conn.execute('PRAGMA user_version').fetchone()[0] > 1:
+        conn.close()
+        raise RuntimeError('Unsupported database version')
+    conn.execute('BEGIN IMMEDIATE')
 
     conn.execute(
         """
@@ -91,6 +97,20 @@ def init_db():
     conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS import_operation ON import_history(operation_id)')
     add_column_if_missing(conn, 'import_jobs', 'resume_status', "resume_status TEXT DEFAULT ''")
     add_column_if_missing(conn, 'import_jobs', 'attempts', 'attempts INTEGER DEFAULT 0')
+    for name, spec in [('retry_at', 'INTEGER DEFAULT 0'), ('reserved_bytes', 'INTEGER DEFAULT 0'),
+                       ('review_required', 'INTEGER DEFAULT 0'), ('cancel_requested', 'INTEGER DEFAULT 0')]:
+        add_column_if_missing(conn, 'import_jobs', name, f'{name} {spec}')
+    conn.execute("""CREATE TABLE IF NOT EXISTS import_plans (
+        job_id INTEGER PRIMARY KEY, mode TEXT NOT NULL, stage TEXT, method TEXT, remove_source INTEGER,
+        revision INTEGER NOT NULL DEFAULT 0)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS import_files (
+        job_id INTEGER, position INTEGER, source TEXT, target TEXT, size INTEGER, modified INTEGER,
+        season INTEGER, episode INTEGER, episode_title TEXT, included INTEGER DEFAULT 1,
+        state TEXT DEFAULT 'planned', PRIMARY KEY(job_id,position))""")
+    add_column_if_missing(conn, 'import_files', 'source_inode', 'source_inode TEXT')
+    conn.execute("""CREATE TABLE IF NOT EXISTS cleanup_queue (
+        job_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, retry_at INTEGER DEFAULT 0, error TEXT DEFAULT '')""")
+    conn.execute('PRAGMA user_version=1')
     conn.commit()
     conn.close()
 
@@ -105,9 +125,13 @@ def recover_interrupted_jobs():
     # One service instance owns the database. Never restart an unknown import as a download.
     with closing(get_conn()) as conn, conn:
         conn.execute("""UPDATE import_jobs SET status = CASE
+            WHEN status='importing' AND id IN (SELECT job_id FROM import_plans) THEN 'resume_import'
+            WHEN status='starting' THEN 'queued_space'
+            WHEN status='adding' AND resume_status IN ('metadata','waiting_files','queued_space') THEN resume_status
             WHEN status='selecting' THEN 'waiting_files'
+            WHEN status='muxing' AND mux_result_path!='' THEN 'mux_review'
             WHEN status='muxing' THEN 'needs_mux'
-            WHEN status='checking' THEN resume_status
+            WHEN status='checking' AND resume_status!='' THEN resume_status
             WHEN status='staging' AND staging_path != '' THEN 'queued_media'
             WHEN status='staging' THEN 'waiting'
             WHEN status='importing' AND resume_status IN ('needs_mux','mux_review') THEN resume_status
@@ -116,10 +140,27 @@ def recover_interrupted_jobs():
             WHERE status IN ('checking','selecting','muxing','staging','importing','starting','adding')""")
         conn.execute("""UPDATE import_jobs SET status='waiting_files'
             WHERE file_selection_required=1 AND file_selection_done=0
-            AND status IN ('waiting','error','queued_space')""")
+            AND status IN ('waiting','queued_space')""")
+
+
+CLAIMS = {
+    'checking': {'metadata','waiting','waiting_files','queued_media','queued_space'},
+    'selecting': {'waiting_files'},
+    'importing': {'waiting','needs_mux','mux_review','resume_import'},
+    'muxing': {'needs_mux','mux_review'},
+    'needs_mux': {'muxing'},
+    'mux_review': {'muxing'},
+}
+
+
+def reserve_start(jid, size):
+    with closing(get_conn()) as conn, conn:
+        conn.execute('UPDATE import_jobs SET reserved_bytes=? WHERE id=?', (size, jid))
 
 
 def claim_job(job_id, expected, target):
+    if expected not in CLAIMS.get(target, set()):
+        raise JobConflict(f'Недопустимый переход {expected} → {target}')
     with closing(get_conn()) as conn, conn:
         changed = conn.execute("""UPDATE import_jobs SET status=?, resume_status=status,
             updated_at=?, error='' WHERE id=? AND status=?""",
@@ -129,10 +170,17 @@ def claim_job(job_id, expected, target):
 
 
 def retry_transient(job, message):
+    delay = config.JOB_RETRY_DELAY_SECONDS * 2 ** min(job['attempts'], 8)
     with closing(get_conn()) as conn, conn:
-        conn.execute("""UPDATE import_jobs SET attempts=attempts+1, error=?,
-            status=CASE WHEN attempts>=2 THEN 'error' ELSE ? END WHERE id=?""",
-            (message, job['status'], job['id']))
+        conn.execute("""UPDATE import_jobs SET attempts=attempts+1, error=?, retry_at=?,resume_status=?,
+            status=CASE WHEN attempts>=? THEN 'error' ELSE 'retry_pending' END WHERE id=?""",
+            (message, int(time.time()) + delay, job['status'], config.JOB_RETRY_LIMIT, job['id']))
+
+
+def activate_retries():
+    with closing(get_conn()) as conn, conn:
+        conn.execute("""UPDATE import_jobs SET status=resume_status WHERE status='retry_pending'
+                     AND retry_at<=?""", (int(time.time()),))
 
 
 def upsert_job(
@@ -148,6 +196,8 @@ def upsert_job(
     start_episode: int = 1,
     file_selection_required: bool = False,
     initial_status: str | None = None,
+    review_required: bool = False,
+    resume_status: str = '',
 ):
     now = datetime.now(timezone.utc).isoformat()
     initial_status = initial_status or ("waiting_files" if file_selection_required else "waiting")
@@ -176,9 +226,9 @@ def upsert_job(
             selected_tracks_json,
             file_selection_required,
             file_selection_done,
-            selected_file_ids_json
+            selected_file_ids_json, review_required, resume_status
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', '', ?, 0, '')
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', '', ?, 0, '', ?, ?)
         ON CONFLICT(torrent_hash) DO NOTHING
         """,
         (
@@ -195,7 +245,7 @@ def upsert_job(
             initial_status,
             now,
             now,
-            1 if file_selection_required else 0,
+            1 if file_selection_required else 0, review_required, resume_status,
         ),
     )
     conn.commit()
@@ -218,8 +268,16 @@ def list_jobs(status: str | None = None):
             "SELECT * FROM import_jobs ORDER BY created_at DESC"
         ).fetchall()
 
+    jobs = [row_to_dict(row) for row in rows]
+    progress = {row['job_id']:dict(row) for row in conn.execute("""
+        SELECT job_id,COUNT(*) total_files,SUM(size) total_bytes,
+        SUM(state!='planned') done_files,SUM(IIF(state!='planned',size,0)) done_bytes
+        FROM import_files JOIN import_jobs ON import_jobs.id=job_id WHERE included=1 GROUP BY job_id""")}
     conn.close()
-    return [row_to_dict(row) for row in rows]
+    for job in jobs:
+        if job['id'] in progress:
+            job['progress'] = progress[job['id']]
+    return jobs
 
 
 def get_job_by_id(job_id: int):
@@ -256,6 +314,7 @@ def get_waiting_jobs():
         """
         SELECT * FROM import_jobs
         WHERE status IN ('waiting', 'metadata', 'waiting_files', 'queued_media')
+          AND id NOT IN (SELECT job_id FROM import_plans)
         ORDER BY created_at ASC
         """
     ).fetchall()
@@ -373,7 +432,7 @@ def update_mux_selection(
             selected_tracks_json = ?,
             error = ?,
             updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status = 'muxing'
         """,
         (
             status,
@@ -392,6 +451,7 @@ def set_file_selection_result(
     job_id: int,
     selected_file_ids: list[int],
     status: str = "waiting",
+    error: str = '',
 ):
     now = datetime.now(timezone.utc).isoformat()
 
@@ -400,15 +460,17 @@ def set_file_selection_result(
         """
         UPDATE import_jobs
         SET status = ?,
-            file_selection_done = 1,
+            file_selection_done = ?,
             selected_file_ids_json = ?,
-            error = '',
+            error = ?,
             updated_at = ?
         WHERE id = ?
         """,
         (
             status,
+            bool(selected_file_ids),
             json.dumps([int(item) for item in selected_file_ids], ensure_ascii=False),
+            error,
             now,
             job_id,
         ),
@@ -420,14 +482,16 @@ def set_file_selection_result(
 def delete_job(job_id: int):
     with closing(get_conn()) as conn, conn:
         changed = conn.execute("""DELETE FROM import_jobs WHERE id=? AND status IN
-            ('waiting','metadata','waiting_files','needs_mux','mux_review','error','queued_space','queued_media','imported')""", (job_id,))
+            ('waiting','metadata','waiting_files','needs_mux','mux_review','error','queued_space','queued_media','imported','import_review','retry_pending','resume_import')""", (job_id,))
         if not changed.rowcount:
             if not conn.execute('SELECT id FROM import_jobs WHERE id=?', (job_id,)).fetchone():
                 raise LookupError('Job not found')
             raise JobConflict('Задача выполняется')
+        conn.execute('DELETE FROM import_files WHERE job_id=?', (job_id,))
+        conn.execute('DELETE FROM import_plans WHERE job_id=?', (job_id,))
 
 
-def record_import_history(job: dict, details: dict | None = None, *, finish=False) -> dict:
+def record_import_history(job: dict, details: dict | None = None, *, finish=False, cleanup=None) -> dict:
     """Records an imported job into the persistent import_history table."""
     now = datetime.now(timezone.utc).isoformat()
     torrent_hash = job.get("torrent_hash") or ""
@@ -435,16 +499,21 @@ def record_import_history(job: dict, details: dict | None = None, *, finish=Fals
     title = job.get("title") or ""
     plex_title = job.get("plex_title") or title
     year = str(job.get("year") or "")
-    season = int(job.get("season", 1) or 1)
-    episode = int(job.get("episode", 1) or 1)
+    season = int(job['season']) if job.get('season') is not None else 1
+    episode = int(job['episode']) if job.get('episode') is not None else 1
     imported_at = job.get("imported_at") or now
     details_json = json.dumps(details or {}, ensure_ascii=False)
 
     with closing(get_conn()) as conn, conn:
         if finish:
-            changed = conn.execute("DELETE FROM import_jobs WHERE id=? AND status='importing'", (job['id'],))
+            changed = conn.execute("DELETE FROM import_jobs WHERE id=? AND status='importing' AND cancel_requested=0", (job['id'],))
             if not changed.rowcount:
+                if conn.execute('SELECT id FROM import_jobs WHERE id=? AND cancel_requested=1', (job['id'],)).fetchone():
+                    raise ValueError('Импорт остановлен. Для продолжения нажмите «Повторить»')
                 raise JobConflict('Import no longer active')
+            if cleanup:
+                conn.execute('INSERT INTO cleanup_queue(job_id,payload) VALUES(?,?)',
+                             (job['id'],json.dumps(cleanup)))
         cursor = conn.cursor()
         cursor.execute(
             """

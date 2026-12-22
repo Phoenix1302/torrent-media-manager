@@ -13,6 +13,8 @@ const State = {
   selectedTorrentHash: null,
   selectedTmdbItem: null,
   tmdbResults: [],
+  tmdbSnapshot: null,
+  analysisId: 0,
   activeMuxJobId: null,
   fileDrafts: {}, // jobId -> { files, selectedIds }
   muxTrackDrafts: {}, // jobId -> { internalAudio, internalSubs, externalAudio, externalSubs }
@@ -248,7 +250,8 @@ const Modal = {
               </select>
             </div>
             <div style="font-size: 11px; color: var(--muted); line-height: 1.4;">
-              Хэш торрента: <code>${(hash || "").slice(0, 8)}</code>
+              Хэш торрента: <code>${escapeHtml((hash || "").slice(0, 8))}</code>
+              <label class="checkbox-row"><input id="modalReview" type="checkbox">Проверить план импорта</label>
             </div>
           </div>
           <div class="modal-footer">
@@ -281,7 +284,7 @@ const Modal = {
           if (act === "confirm") {
             const titleVal = (document.getElementById("modalJobTitleInput")?.value || "").trim() || cleanTitle;
             const typeVal = document.getElementById("modalJobMediaTypeSelect")?.value || initialCategory;
-            finish({ title: titleVal, mediaType: typeVal });
+            finish({ title: titleVal, mediaType: typeVal, review: $('modalReview').checked });
           } else {
             finish(null);
           }
@@ -332,6 +335,9 @@ function onMediaTypeUserChange() {
   State.mediaTypeLocked = true;
   updateMediaTypeLockUi();
   onMediaTypeChange();
+  State.tmdbSnapshot = null;
+  State.lastTmdbWarning = '';
+  renderTmdbResults([]);
 }
 
 function applyMediaTypeRecommendation() {
@@ -342,7 +348,7 @@ function applyMediaTypeRecommendation() {
     State.mediaTypeLocked = false;
     updateMediaTypeLockUi();
     onMediaTypeChange();
-    Toast.success(`Установлена категория: ${State.currentRecommendation.label}`);
+    handleAnalyze();
   }
 }
 

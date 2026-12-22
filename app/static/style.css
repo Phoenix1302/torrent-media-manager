@@ -1413,7 +1413,7 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      pointer-events: auto;
+      pointer-events: none;
       animation: toastIn 0.25s cubic-bezier(0.4, 0, 0.2, 1) forwards;
     }
 
@@ -1444,6 +1444,13 @@
       pointer-events: none;
       transition: opacity 0.22s cubic-bezier(0.16, 1, 0.3, 1);
     }
+
+    #importPlan { margin: auto; max-height: 90vh; overflow: auto; }
+    #importPlan td { overflow-wrap: anywhere; padding: 8px; }
+    #importPlan input[type=number] { min-width: 70px; }
+    #importPlan input:not([type]) { min-width: 130px; }
+    #importPlan::backdrop { background: rgba(5, 8, 16, .78); }
+    #planError { color: var(--danger); }
 
     .modal-backdrop.show {
       opacity: 1;

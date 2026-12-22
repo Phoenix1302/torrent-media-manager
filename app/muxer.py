@@ -1,17 +1,18 @@
 import asyncio
-from collections import deque
-from media_inspector import inspect_file_with_mkvmerge
-from space_manager import reserve_media
 import json
 import logging
 import re
+import config
+import uuid
 import shutil
 import subprocess
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 from database import update_mux_selection
+from media_inspector import inspect_file_with_mkvmerge, track_layout
 from media_scan import (
     VIDEO_EXTENSIONS,
     build_episode_map,
@@ -21,6 +22,7 @@ from media_scan import (
     season_number,
 )
 from mux_builder import build_advanced_mkvmerge_cmd
+from space_manager import check_media, reserve_media
 
 logger = logging.getLogger(__name__)
 
@@ -143,17 +145,6 @@ def get_all_active_mux() -> dict[int, dict[str, Any]]:
     return progress_tracker.get_all_active()
 
 
-def ensure_clean_result_dir(staging_path: str | Path) -> Path:
-    staging = Path(staging_path)
-    result_dir = staging / "Result"
-
-    if result_dir.exists():
-        shutil.rmtree(result_dir)
-
-    result_dir.mkdir(parents=True, exist_ok=True)
-    return result_dir
-
-
 def find_group_by_id(groups: list[dict], group_id: str):
     for group in groups:
         if group.get("id") == group_id:
@@ -185,8 +176,7 @@ def match_external_file(
     selected_order_map: dict[int, Path],
 ) -> Path | None:
     """
-    Attempts to match an external track to a video by episode number first;
-    falls back to index ordering.
+    Match by episode, unique equal stem or a single unnumbered track.
     """
     video_episode = parse_episode_number_from_filename(video_file)
 
@@ -198,6 +188,10 @@ def match_external_file(
                       if parse_episode_number_from_filename(path) == video_episode
                       and (season is None or season_number(path) in (season, None))]
         return candidates[0] if len(candidates) == 1 else None
+    # An equal number of unnumbered files is not enough to infer their order.
+    if len(selected_files) > 1:
+        matches = [path for path in selected_files if path.stem.casefold() == video_file.stem.casefold()]
+        return matches[0] if len(matches) == 1 else None
     return selected_order_map.get(video_index)
 
 
@@ -304,7 +298,7 @@ async def run_cmd_async_with_progress(
             stderr_chunks.append(chunk.decode("utf-8", errors="replace"))
 
     try:
-        async with asyncio.timeout(6 * 3600):
+        async with asyncio.timeout(config.MUX_TIMEOUT_SECONDS):
             await asyncio.gather(read_stdout(), read_stderr(), process.wait())
     finally:
         if process.returncode is None:
@@ -347,6 +341,8 @@ def _prepare_groups_for_matching(staging: Path, scan: dict, selected_tracks: dic
         audio_group_data.append(
             {
                 "group": group,
+                "mapping": sel.get("mapping") or {},
+                "used": set(),
                 "track_name": track_name,
                 "language": language,
                 "is_default": is_default,
@@ -377,6 +373,8 @@ def _prepare_groups_for_matching(staging: Path, scan: dict, selected_tracks: dic
         subtitle_group_data.append(
             {
                 "group": group,
+                "mapping": sel.get("mapping") or {},
+                "used": set(),
                 "track_name": track_name,
                 "language": language,
                 "is_default": is_default,
@@ -391,6 +389,57 @@ def _prepare_groups_for_matching(staging: Path, scan: dict, selected_tracks: dic
     return audio_group_data, subtitle_group_data
 
 
+def resolve_track(group, staging, video, index):
+    key = str(video.relative_to(staging))
+    manual = group['mapping'].get(key)
+    if manual:
+        matched = staging / manual
+        if matched not in group['files']:
+            raise ValueError(f'Нет такой дорожки в группе: {manual}')
+    else:
+        matched = match_external_file(video, index, group['files'], group['episode_map'], group['order_map'])
+    if not matched or matched in group['used']:
+        raise ValueError(f'Укажите отдельную дорожку для каждой серии: {key}')
+    group['used'].add(matched)
+    return matched
+
+
+def verify_tracks(original, output, selection, audio, subs):
+    advanced = any(k in selection for k in ('keep_internal_audio_ids','keep_internal_subtitle_ids'))
+    expected = {}
+    actual = []
+    for kind in ('video','audio','subtitle'):
+        key = kind + '_tracks'
+        keep = selection.get(f'keep_internal_{kind}_ids') or []
+        for track in original[key]:
+            if kind == 'video' or not advanced or track['id'] in keep:
+                expected[(0,track['id'])] = (kind, track)
+        actual.extend((track['id'],kind,track) for track in output[key])
+    for index, track in enumerate(audio + subs, 1):
+        expected[(index,0)] = ('audio' if index <= len(audio) else 'subtitle', track)
+    order = selection.get('track_order') or []
+    if isinstance(order,str):
+        order = order.split(',')
+    keys = [tuple(map(int,key.split(':'))) for key in order] or sorted(expected)
+    if len(keys) != len(actual) or set(keys) != set(expected):
+        raise ValueError('Не совпадает число или порядок дорожек')
+    for spec, (_, actual_kind, track) in zip(keys, sorted(actual)):
+        kind, src = expected[spec]
+        if kind != actual_kind:
+            raise ValueError(f'Неверный тип дорожки: {spec}')
+        if kind == 'video' or not advanced:
+            continue
+        default = selection.get(f'default_{kind}_track_spec')
+        flag = tuple(default) == spec if default is not None else src.get('default_track',src.get('is_default',False))
+        forced = src.get('forced_track',src.get('is_forced',False))
+        if kind == 'subtitle' and spec[0]==0 and 'forced_internal_subtitle_ids' in selection:
+            forced = spec[1] in selection['forced_internal_subtitle_ids']
+        if (src['language'] not in (track['language'],track['language_ietf']) or
+                src.get('name',src.get('track_name','')) != track['name'] or
+                flag != track['default_track'] or forced != track['forced_track']):
+            raise ValueError(f'Не совпадает язык, имя или флаги дорожки: {spec}')
+
+
 def _build_command_for_video(
     staging: Path,
     video_file: Path,
@@ -402,15 +451,7 @@ def _build_command_for_video(
 ):
     matched_audio: list[dict[str, Any]] = []
     for gdata in audio_group_data:
-        matched = match_external_file(
-            video_file=video_file,
-            video_index=index,
-            selected_files=gdata["files"],
-            selected_episode_map=gdata["episode_map"],
-            selected_order_map=gdata["order_map"],
-        )
-        if not matched:
-            raise ValueError(f'Нет однозначного соответствия дорожки для {video_file.name}')
+        matched = resolve_track(gdata, staging, video_file, index)
         if matched:
             matched_audio.append(
                 {
@@ -425,15 +466,7 @@ def _build_command_for_video(
 
     matched_subtitles: list[dict[str, Any]] = []
     for gdata in subtitle_group_data:
-        matched = match_external_file(
-            video_file=video_file,
-            video_index=index,
-            selected_files=gdata["files"],
-            selected_episode_map=gdata["episode_map"],
-            selected_order_map=gdata["order_map"],
-        )
-        if not matched:
-            raise ValueError(f'Нет однозначного соответствия дорожки для {video_file.name}')
+        matched = resolve_track(gdata, staging, video_file, index)
         if matched:
             matched_subtitles.append(
                 {
@@ -478,7 +511,17 @@ def _build_command_for_video(
     return cmd, matched_audio, matched_subtitles
 
 
-async def mux_release_async(
+async def mux_release_async(staging_path, selected_tracks, job_id=None, tracker=None):
+    folder = Path(staging_path) / 'Result' / uuid.uuid4().hex
+    try:
+        return await _mux_attempt(folder, staging_path, selected_tracks, job_id, tracker)
+    except BaseException:
+        await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)
+        raise
+
+
+async def _mux_attempt(
+    result_dir,
     staging_path: str | Path,
     selected_tracks: dict,
     job_id: int | None = None,
@@ -508,17 +551,17 @@ async def mux_release_async(
     audio_group_data, subtitle_group_data = _prepare_groups_for_matching(staging, scan, selected_tracks)
 
     for group in audio_group_data + subtitle_group_data:
-        if not group['episode_map'] and len(group['files']) != len(video_files):
+        if not group['mapping'] and not group['episode_map'] and len(group['files']) != len(video_files):
             raise ValueError('Число внешних дорожек и серий различается')
-    names = [make_output_name(path) for path in video_files]
+    names = [path.relative_to(staging).parent / make_output_name(path) for path in video_files]
     if len(set(names)) != len(names):
         raise ValueError('Совпадают имена выходных файлов')
+    originals = []
     baseline = None
     for video in video_files:
         inspected = await asyncio.to_thread(inspect_file_with_mkvmerge, video)
-        signature = [(kind, t['id'], t.get('language'), t.get('name'))
-                     for kind in ('video_tracks', 'audio_tracks', 'subtitle_tracks')
-                     for t in inspected[kind]]
+        originals.append(inspected)
+        signature = track_layout(inspected)
         if baseline is not None and signature != baseline:
             raise ValueError(f'Разный состав дорожек: {video.name}')
         baseline = signature
@@ -530,15 +573,19 @@ async def mux_release_async(
     commands = []
     for index, video_file in enumerate(video_files):
         commands.append(_build_command_for_video(
-            staging, video_file, index, staging / 'Result' / names[index],
+            staging, video_file, index, result_dir / names[index],
             audio_group_data, subtitle_group_data, selected_tracks,
         ))
-    result_dir = await asyncio.to_thread(ensure_clean_result_dir, staging)
+    peak = sum(p.stat().st_size for p in video_files) + sum(
+        t['path'].stat().st_size for _, audio, subs in commands for t in audio + subs)
+    check_media(staging, int(peak * 1.05))
+    result_dir.mkdir(parents=True)
     warnings = []
     items = []
 
     for index, video_file in enumerate(video_files):
-        output_file = result_dir / make_output_name(video_file)
+        output_file = result_dir / names[index]
+        output_file.parent.mkdir(parents=True, exist_ok=True)
 
         if tracker and job_id is not None:
             tracker.update_progress(
@@ -569,7 +616,8 @@ async def mux_release_async(
                 current_file_name=video_file.name,
             )
 
-        await asyncio.to_thread(inspect_file_with_mkvmerge, output_file)
+        checked = await asyncio.to_thread(inspect_file_with_mkvmerge, output_file)
+        verify_tracks(originals[index], checked, selected_tracks, matched_audio, matched_subtitles)
         items.append(
             {
                 "video": str(video_file),
@@ -636,24 +684,25 @@ def mux_release(
         )
 
 
+_slots = asyncio.Semaphore(config.MUX_MAX_PARALLEL)
+
+
 async def run_mux_job_async(
     job_id: int,
     staging_path: str | Path,
     selected_tracks: dict,
+    previous_result: str = "",
 ) -> dict[str, Any]:
     """
     Complete background task spawned when muxing is initiated.
     Executes muxing, updates database status, and updates progress tracker.
     """
     try:
-        mux_result = await mux_release_async(
-            staging_path=staging_path,
-            selected_tracks=selected_tracks,
-            job_id=job_id,
-            tracker=progress_tracker,
-        )
+        async with _slots:
+            mux_result = await mux_release_async(staging_path, selected_tracks, job_id, progress_tracker)
 
-        update_mux_selection(
+        await asyncio.to_thread(
+            update_mux_selection,
             job_id=job_id,
             status="mux_review",
             mux_result_path=mux_result.get("result_dir", ""),
@@ -666,10 +715,11 @@ async def run_mux_job_async(
 
     except (Exception, asyncio.CancelledError) as exc:
         logger.exception("Background mux job %s failed: %s", job_id, exc)
-        update_mux_selection(
+        await asyncio.to_thread(
+            update_mux_selection,
             job_id=job_id,
-            status="needs_mux",
-            mux_result_path="",
+            status="mux_review" if previous_result else "needs_mux",
+            mux_result_path=previous_result,
             selected_tracks=selected_tracks,
             error=str(exc) or "Склейка отменена",
         )
@@ -680,13 +730,7 @@ async def run_mux_job_async(
 
 
 def has_result_files(staging_path: str | Path) -> bool:
-    result_dir = Path(staging_path) / "Result"
-    if not result_dir.exists():
-        return False
-    for path in result_dir.iterdir():
-        if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
-            return True
-    return False
+    return bool(list_result_video_files(staging_path))
 
 
 def list_result_video_files(staging_path: str | Path) -> list[Path]:
@@ -696,7 +740,7 @@ def list_result_video_files(staging_path: str | Path) -> list[Path]:
     return sorted(
         [
             path
-            for path in result_dir.iterdir()
+            for path in result_dir.rglob('*')
             if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
         ],
         key=lambda p: natural_sort_key(p.name),

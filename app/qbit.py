@@ -1,13 +1,13 @@
 import math
-import time
 import threading
+import time
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from config import QBITTORRENT_HOST, QBITTORRENT_USER, QBITTORRENT_PASS
+from config import QBITTORRENT_HOST, QBITTORRENT_PASS, QBITTORRENT_USER
 
 _SESSION_LOCK = threading.Lock()
 _SHARED_SESSION: requests.Session | None = None
@@ -180,6 +180,7 @@ def normalize_torrent(item: dict[str, Any]):
         "eta": eta,
         "eta_text": format_eta(eta),
         "category": item.get("category", ""),
+        "download_path": item.get("download_path", ""),
         "save_path": item.get("save_path", ""),
         "content_path": item.get("content_path", ""),
         "added_on": item.get("added_on", 0),
@@ -202,12 +203,17 @@ def get_torrent_by_hash(torrent_hash: str):
     return None
 
 
+def web_api_version():
+    return tuple(int(n) for n in qbit_get('/api/v2/app/webapiVersion').text.strip().split('.'))
+
+
 def add_magnet(magnet: str, category: str = ''):
-    # The client fetches metadata, then stops without waiting for a browser request.
-    response = qbit_post('/api/v2/torrents/add', data={
-        'urls': magnet, 'category': category, 'stopCondition': 'MetadataReceived',
-    })
-    return {'status': 'ok', 'message': response.text}
+    native = web_api_version() >= (2, 8, 15)
+    data = {'urls': magnet, 'category': category}
+    if native:
+        data['stopCondition'] = 'MetadataReceived'
+    response = qbit_post('/api/v2/torrents/add', data=data)
+    return {'status': 'ok', 'message': response.text, 'native_stop': native}
 
 
 def add_torrent_file(
@@ -378,13 +384,13 @@ def select_torrent_files(torrent_hash, selected_file_ids):
     files = list_torrent_files_no_pause(torrent_hash)
     selected = set(selected_file_ids)
     all_ids = {item['index'] for item in files}
-    if not selected or not selected <= all_ids:
+    if not selected or not selected <= all_ids or len(all_ids) != len(files):
         raise ValueError('Неизвестный индекс файла')
     set_file_priority(torrent_hash, sorted(selected), 1)
     set_file_priority(torrent_hash, sorted(all_ids - selected), 0)
     for _ in range(10):
         current = list_torrent_files_no_pause(torrent_hash)
-        if ({f['index'] for f in current} == all_ids and
+        if (len(current) == len(all_ids) and {f['index'] for f in current} == all_ids and
                 {f['index'] for f in current if f['selected']} == selected):
             return sorted(selected)
         time.sleep(0.2)

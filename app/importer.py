@@ -1,29 +1,36 @@
+import ctypes
+import errno
 import os
 import re
 import shutil
 import tempfile
-from space_manager import reserve_media
-from media_scan import season_number, parse_episode_number_from_filename, VIDEO_EXTENSIONS, natural_sort_key
 from pathlib import Path
 
 from config import (
-    WATCH_PATH,
-    MOVIES_PATH,
-    TV_PATH,
     ANIME_PATH,
     CARTOONS_PATH,
-    IMPORT_MODE,
     DIR_MODE,
     FILE_MODE,
-    TARGET_UID,
+    IMPORT_MODE,
+    MOVIES_PATH,
     TARGET_GID,
+    TARGET_UID,
+    TV_PATH,
+    WATCH_PATH,
 )
+from media_scan import (
+    VIDEO_EXTENSIONS,
+    natural_sort_key,
+    parse_episode_number_from_filename,
+    season_number,
+)
+from space_manager import media_root, reserve_media
 
 
 def safe_name(name: str) -> str:
     name = re.sub(r'[\\/:*?"<>|]', "", name)
     name = re.sub(r"\s+", " ", name)
-    return name.strip()
+    return name.strip().strip(".") or "Untitled"
 
 
 def chmod_path(path: Path, mode: int):
@@ -42,70 +49,63 @@ def chown_path(path: Path, uid: int | None = None, gid: int | None = None):
         pass
 
 
-def is_library_root(path: Path) -> bool:
-    library_roots = {
-        str(Path(MOVIES_PATH)),
-        str(Path(TV_PATH)),
-        str(Path(ANIME_PATH)),
-        str(Path(CARTOONS_PATH)),
-    }
-
-    return str(path) in library_roots
-
-
 def ensure_parent_dir(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    current = path.parent
-
-    while True:
-        chmod_path(current, DIR_MODE)
-        chown_path(current, TARGET_UID, TARGET_GID)
-
-        if is_library_root(current):
+    missing = []
+    for directory in path.parents:
+        if directory.exists():
             break
+        missing.append(directory)
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            continue
+        chmod_path(directory, DIR_MODE)
+        chown_path(directory)
 
-        parent = current.parent
 
-        if parent == current:
-            break
+def publish_copy(tmp, target):
+    try:
+        os.link(tmp, target)
+    except FileExistsError:
+        raise
+    except OSError as original:
+        # Linux renameat2(AT_FDCWD, ..., RENAME_NOREPLACE). Fail closed on unsupported FS.
+        rename = getattr(ctypes.CDLL(None, use_errno=True), 'renameat2', None)
+        if rename is None:
+            raise original
+        if rename(-100, os.fsencode(tmp), -100, os.fsencode(target), 1):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(target)) from original
 
-        current = parent
 
-
-def apply_import_permissions(target: Path):
-    chmod_path(target, FILE_MODE)
-    chown_path(target, TARGET_UID, TARGET_GID)
-
-    current = target.parent
-
-    while True:
-        chmod_path(current, DIR_MODE)
-        chown_path(current, TARGET_UID, TARGET_GID)
-
-        if is_library_root(current):
-            break
-
-        parent = current.parent
-
-        if parent == current:
-            break
-
-        current = parent
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+    finally:
+        os.close(fd)
 
 
 def resolve_download_path(torrent: dict):
     content_path = torrent.get("content_path")
 
-    if content_path and Path(content_path).exists():
-        return Path(content_path)
+    if content_path:
+        path = Path(content_path)
+        if not path.exists():
+            # A missing mount must not redirect a move to a namesake in WATCH_PATH.
+            raise FileNotFoundError(f'Путь qBittorrent недоступен: {path}')
+        return path
 
     name = torrent.get("name")
 
     if not name:
         raise RuntimeError("Torrent name is empty")
 
-    fallback = Path(WATCH_PATH) / name
+    fallback = Path(torrent.get('save_path') or WATCH_PATH) / name
 
     if fallback.exists():
         return fallback
@@ -156,7 +156,7 @@ def find_largest_video_file(folder: str | Path):
 
 def build_movie_target(metadata: dict, source_file: Path, root_path: str):
     title = safe_name(metadata["title"])
-    year = metadata.get("year", "").strip()
+    year = safe_name(str(metadata["year"])) if metadata.get("year") else ""
 
     if year:
         file_name = f"{title} ({year}){source_file.suffix}"
@@ -175,7 +175,7 @@ def build_show_target(
     episode_title: str = "",
 ):
     title = safe_name(metadata["title"])
-    year = metadata.get("year", "").strip()
+    year = safe_name(str(metadata["year"])) if metadata.get("year") else ""
 
     show_folder = f"{title} ({year})" if year else title
     season_folder = f"Season {season:02d}"
@@ -205,10 +205,13 @@ def same_contents(source, target):
 
 
 def import_file(source: Path, target: Path, import_mode_override: str | None = None):
+    media_root(target.parent)
     ensure_parent_dir(target)
     result = {'source': str(source), 'target': str(target)}
     if not source.stat().st_size:
         raise ValueError(f'Empty source: {source}')
+    if target.is_symlink():
+        raise FileExistsError(target)
     if target.exists():
         if same_contents(source, target):
             return dict(result, status='exists')
@@ -223,6 +226,7 @@ def import_file(source: Path, target: Path, import_mode_override: str | None = N
         except OSError:
             pass  # Different devices: publish a verified private copy instead.
         else:
+            sync_directory(target.parent)
             return dict(result, status='imported', method=mode)
 
     with reserve_media(target.parent, source.stat().st_size), tempfile.TemporaryDirectory(
@@ -232,11 +236,12 @@ def import_file(source: Path, target: Path, import_mode_override: str | None = N
         shutil.copy2(source, tmp)
         if not same_contents(source, tmp):
             raise IOError(f'Copy verification failed: {source}')
-        apply_import_permissions(tmp)
+        chmod_path(tmp, FILE_MODE)
+        chown_path(tmp)
         with tmp.open('rb') as f:
             os.fsync(f.fileno())
-        # Atomic no-clobber: even a concurrent publisher cannot replace an existing target.
-        os.link(tmp, target)
+        publish_copy(tmp, target)
+        sync_directory(target.parent)
     return dict(result, status='imported', method='copy' if mode == 'copy' else 'copy_fallback')
 
 
@@ -284,18 +289,21 @@ def preview_series_or_anime_from_path(
 
     items = []
     used_episodes = set()
-    reserved = {(season_number(path.name) or season, parse_episode_number_from_filename(path))
+    def assigned_season(path):
+        relative = path.relative_to(source_root) if source_root.is_dir() else path.name
+        detected = season_number(relative)
+        return season if detected is None or (len(files) == 1 and not season_pack and season != 1) else detected
+
+    reserved = {(assigned_season(path), parse_episode_number_from_filename(path))
                 for path in files}
     fallback_episode = start_episode
 
     for source in files:
         parsed_episode = parse_episode_number_from_filename(source)
 
-        current_season = (season_number(source.name) or season) if len(files) > 1 else season
+        current_season = assigned_season(source)
         if len(files) == 1 and not season_pack:
             episode = episode if episode != 1 or not parsed_episode else parsed_episode
-        elif (current_season, parsed_episode) in used_episodes:
-            raise ValueError(f'Повтор номера серии {parsed_episode}: {source}')
         elif parsed_episode is not None:
             episode = parsed_episode
         else:
@@ -323,6 +331,7 @@ def preview_series_or_anime_from_path(
                 "season": current_season,
                 "episode": episode,
                 "parsed_episode": parsed_episode,
+                "episode_title": episode_title if len(files) == 1 else "",
             }
         )
 

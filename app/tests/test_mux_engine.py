@@ -15,7 +15,6 @@ from muxer import (
     progress_tracker,
 )
 
-
 # --- 1. MediaInspector Tests with JSON Fixtures ---
 
 def test_media_inspector_with_sample_json_fixtures():
@@ -455,8 +454,9 @@ def test_mux_api_endpoints(tmp_path: Path, monkeypatch):
     import database
     monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "test.db"))
 
-    import main
     from fastapi.testclient import TestClient
+
+    import main
 
     database.init_db()
     database.upsert_job('hash99', 'anime', 'Test Show', 'Test Show')
@@ -489,9 +489,9 @@ def test_mux_api_endpoints(tmp_path: Path, monkeypatch):
         "error": "",
     }
 
-    monkeypatch.setattr(main, "get_job_by_id", lambda jid: fake_job if jid == 99 else None)
+    monkeypatch.setattr(main.mux, "get_job_by_id", lambda jid: fake_job if jid == 99 else None)
     monkeypatch.setattr(database, "get_job_by_id", lambda jid: fake_job if jid == 99 else None)
-    monkeypatch.setattr(main, "update_mux_selection", lambda **kw: None)
+    monkeypatch.setattr(main.mux, "update_mux_selection", lambda **kw: None)
 
     client = TestClient(main.app)
 
@@ -531,7 +531,7 @@ def test_mux_api_endpoints(tmp_path: Path, monkeypatch):
     async def fake_run_mux(*args, **kwargs):
         return {}
 
-    monkeypatch.setattr(main, "run_mux_job_async", fake_run_mux)
+    monkeypatch.setattr(main.mux, "run_mux_job_async", fake_run_mux)
 
     resp = client.post(
         "/api/jobs/99/start-mux",

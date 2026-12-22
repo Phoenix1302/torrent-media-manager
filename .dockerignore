@@ -1,0 +1,7 @@
+.git
+.env
+*.env
+data
+.before-rollback.*
+**/*.db*
+**/__pycache__

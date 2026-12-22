@@ -36,7 +36,7 @@ async def _execute_single_tmdb_search(query: str, media_type: str) -> list[dict]
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.get(TMDB_BASE + endpoint, params=params)
             if response.status_code != 200:
-                return []
+                raise RuntimeError(f"TMDB HTTP {response.status_code}")
             data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise RuntimeError("Сервис TMDB временно недоступен") from exc

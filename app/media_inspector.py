@@ -100,6 +100,9 @@ def inspect_file_with_mkvmerge(
                 f"Failed to parse mkvmerge -J JSON output for {path}: {result.stdout[:500]}"
             ) from exc
 
+    if raw_json is None and (data.get('errors') or not data.get('tracks')):
+        raise RuntimeError(f'mkvmerge не смог прочитать дорожки: {path}')
+
     # Parse container info
     container = data.get("container", {})
     container_props = container.get("properties", {})
@@ -241,10 +244,18 @@ def inspect_file_with_mkvmerge(
     }
 
 
+def track_layout(tracks):
+    return [
+        (kind, track['id'], track.get('language'), track.get('name'), track.get('codec'), track.get('channels'))
+        for kind in ('video_tracks', 'audio_tracks', 'subtitle_tracks')
+        for track in tracks[kind]
+    ]
+
+
 def scan_release_tracks(staging_path: Path | str) -> dict[str, Any]:
     """
     Combines external files scanning (from `media_scan.scan_release`) with
-    `inspect_file_with_mkvmerge` on the first/sample video file.
+    `inspect_file_with_mkvmerge` on every video, comparing it with the first.
 
     Produces a unified track schema containing:
     - all fields from scan_release (root_path, videos, audio_groups, subtitle_groups, has_external_tracks, ...)
@@ -265,10 +276,15 @@ def scan_release_tracks(staging_path: Path | str) -> dict[str, Any]:
 
     if videos:
         first_video_path = Path(videos[0]["path"])
-        if first_video_path.exists():
-            internal_tracks = inspect_file_with_mkvmerge(first_video_path)
+        internal_tracks = inspect_file_with_mkvmerge(first_video_path)
 
     result = dict(scan)
+    baseline = track_layout(internal_tracks)
+    result['differences'] = []
+    for item in videos[1:]:
+        tracks = track_layout(inspect_file_with_mkvmerge(item['path']))
+        if tracks != baseline:
+            result['differences'].append({'video':item['relative_path'], 'tracks':tracks})
     result["internal_tracks"] = internal_tracks
     result["external_groups"] = {
         "audio": scan.get("audio_groups", []),

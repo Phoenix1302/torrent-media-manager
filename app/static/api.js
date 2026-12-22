@@ -156,6 +156,13 @@ function onMediaTypeChange() {
 }
 
 function resetAddForm() {
+  State.analysisId++;
+  State.tmdbSnapshot = null;
+  State.tmdbResults = [];
+  State.lastTmdbWarning = '';
+  restoreAnalyzeButton();
+  $('reviewRequired').checked = false;
+  $('seasonPack').checked = false;
   $("magnetInput").value = "";
   clearSelectedTorrentFile();
   $("manualQuery").value = "";
@@ -186,6 +193,12 @@ function resetAddForm() {
 /* ==========================================================================
    ANALYZE & TMDB METADATA SEARCH
    ========================================================================== */
+function restoreAnalyzeButton() {
+  const btn = $('btnAnalyze');
+  btn.disabled = false;
+  if (btn.dataset.label) btn.innerHTML = btn.dataset.label;
+}
+
 async function handleAnalyze() {
   const mode = State.addMode;
   const magnet = $("magnetInput").value.trim();
@@ -203,7 +216,8 @@ async function handleAnalyze() {
   }
 
   const btn = $("btnAnalyze");
-  const origText = btn.innerHTML;
+  const requestId = ++State.analysisId;
+  btn.dataset.label ||= btn.innerHTML;
   btn.disabled = true;
   btn.innerHTML = `<span>⏳ Поиск метаданных...</span>`;
 
@@ -214,15 +228,32 @@ async function handleAnalyze() {
 
     if (mode === "file" && file) {
       formData.append("torrent_file", file);
-    } else if (magnet) {
+    } else if (mode === 'magnet' && magnet) {
       formData.append("magnet", magnet);
     }
 
     formData.append("auto_type", !State.mediaTypeLocked);
     const data = await apiRequest("/api/analyze", { method: "POST", body: formData });
+    if (requestId !== State.analysisId || mode !== State.addMode ||
+        manualQuery !== $('manualQuery').value.trim() ||
+        (mode === 'file' ? file !== State.selectedTorrentFile : magnet !== $('magnetInput').value.trim())) return;
     if (data.status === "ok") {
+      if (State.mediaTypeLocked && data.media_type !== $('mediaType').value) {
+        Toast.warn('Категория изменилась. Выполните поиск ещё раз.');
+        return;
+      }
+      const queryKey = JSON.stringify([data.query, data.raw_name, data.tmdb_type]);
+      const previous = State.tmdbSnapshot;
       State.lastTmdbWarning = data.tmdb_warning || "";
-      renderTmdbResults(data.results || []);
+      if (data.tmdb_state === 'unavailable' && previous?.key === queryKey) {
+        renderTmdbResults(previous.items);
+        $('tmdbCountBadge').textContent = `Устарело · ${previous.time}`;
+      } else {
+        renderTmdbResults(data.results || []);
+        State.tmdbSnapshot = data.tmdb_state === 'ok' ? {
+          key: queryKey, items: State.tmdbResults, time: new Date().toLocaleString()
+        } : null;
+      }
 
       if (data.info_hash && mode === "file") {
         $("selectedTorrentHashBadge").textContent = `Hash: ${data.info_hash.slice(0, 8)}...`;
@@ -272,7 +303,8 @@ async function handleAnalyze() {
       }
 
       if (data.season_info) {
-        if (data.season_info.season) $("season").value = data.season_info.season;
+        if (data.season_info.season != null) $("season").value = data.season_info.season;
+        $("seasonPack").checked = Boolean(data.season_info.season_pack);
         if (data.season_info.episode) $("episode").value = data.season_info.episode;
         if (data.season_info.start_episode) $("startEpisode").value = data.season_info.start_episode;
       }
@@ -286,8 +318,7 @@ async function handleAnalyze() {
   } catch (err) {
     // apiRequest already toasted
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = origText;
+    if (requestId === State.analysisId) restoreAnalyzeButton();
   }
 }
 
@@ -301,7 +332,7 @@ function renderTmdbResults(items) {
     grid.innerHTML = `
       <div style="grid-column: 1/-1; text-align: center; color: var(--muted); padding: 40px 20px;">
         ${warningHtml}
-        <div>Ничего не найдено в TMDB. Вы можете ввести название папки релиза вручную в блоке ниже.</div>
+        <div>Название релиза можно ввести вручную.</div>
       </div>`;
     return;
   }
@@ -389,11 +420,12 @@ async function handleAddTorrent(selective = false) {
     formData.append("title", title);
     formData.append("plex_title", plexTitle);
     formData.append("year", $("year").value.trim());
-    formData.append("season", Number($("season").value) || 1);
+    formData.append("season", $("season").value || '1');
     formData.append("episode", Number($("episode").value) || 1);
     formData.append("start_episode", Number($("startEpisode").value) || 1);
     formData.append("episode_title", $("episodeTitle").value.trim());
     formData.append("season_pack", $("seasonPack").checked);
+    formData.append('review_required', $('reviewRequired').checked);
 
     await apiRequest(endpoint, { method: "POST", body: formData });
     Toast.success(selective

@@ -65,11 +65,12 @@
 
         <!-- qBittorrent status pill -->
         <div class="qbit-pill" id="qbitStatusPill">
-          <span>qBit: Подключен</span>
+          <span>qBit: проверка…</span>
         </div>
 
         <!-- Disk Usage Widget -->
         <div class="disk-widget" id="diskHeaderWidget" title="Хранилище /mnt/main_data/Media">
+          <small id="downloadSpace"></small>
           <div class="disk-widget-top">
             <span class="disk-widget-free" id="hdrDiskFree">— TB св.</span>
             <span class="disk-widget-total" id="hdrDiskTotal">из — TB</span>
@@ -210,7 +211,7 @@
               <div class="row-3">
                 <div>
                   <label for="season">Сезон</label>
-                  <input id="season" type="number" min="1" value="1">
+                  <input id="season" type="number" min="0" value="1">
                 </div>
                 <div>
                   <label for="episode">Серия</label>
@@ -226,12 +227,13 @@
               <input type="text" id="episodeTitle" placeholder="Необязательно для пакетных релизов">
 
               <label class="checkbox-row">
-                <input id="seasonPack" type="checkbox" checked>
+                <input id="seasonPack" type="checkbox">
                 <span>Пакетный импорт (все серии сезона / Season Pack)</span>
               </label>
             </div>
           </div>
 
+          <label class="checkbox-row"><input id="reviewRequired" type="checkbox">Проверить имена файлов перед импортом</label>
           <!-- Section 3: Submit Buttons -->
           <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);">
             <div class="add-action-buttons">
@@ -280,10 +282,15 @@
           <button class="btn-secondary btn-sm" onclick="fetchJobs(true)">🔄 Обновить список</button>
         </div>
 
+        <div id="jobsStale" role="status" style="color:var(--warning)"></div>
         <!-- Filter bar -->
         <div class="filter-bar" id="jobsFilterBar">
           <button class="filter-btn active" data-filter="all" onclick="filterJobs('all')">Все задачи</button>
           <button class="filter-btn" data-filter="waiting_files" onclick="filterJobs('waiting_files')">🎯 Выбор файлов</button>
+          <button class="filter-btn" data-filter="import_review" onclick="filterJobs('import_review')">План импорта</button>
+          <button class="filter-btn" data-filter="queued_space" onclick="filterJobs('queued_space')">Место для загрузки</button>
+          <button class="filter-btn" data-filter="queued_media" onclick="filterJobs('queued_media')">Место в медиатеке</button>
+          <button class="filter-btn" data-filter="retry_pending" onclick="filterJobs('retry_pending')">Повтор</button>
           <button class="filter-btn" data-filter="needs_mux" onclick="filterJobs('needs_mux')">🎛️ Mux Studio</button>
           <button class="filter-btn" data-filter="muxing" onclick="filterJobs('muxing')">⚙️ Склейка</button>
           <button class="filter-btn" data-filter="waiting" onclick="filterJobs('waiting')">⏳ Ожидание</button>
@@ -345,6 +352,7 @@
               </div>
             </div>
 
+            <div id="muxWarning" role="status" style="color:var(--warning);overflow-wrap:anywhere"></div>
             <!-- Live Muxing Progress View (Active during status='muxing') -->
             <div class="mux-progress-box" id="muxProgressBox" style="display: none;">
               <div class="mux-progress-header">
@@ -497,7 +505,7 @@
       </div>
 
       <div class="footer-right">
-        <span style="color: #6ee7b7;">● Пайплайн активен</span>
+        <a href="/api/health/ready" target="_blank" rel="noopener">Диагностика</a>
         <span>&bull;</span>
         <span>mkvmerge v84+</span>
       </div>
@@ -510,6 +518,7 @@
   <!-- ========================================================================
        APPLICATION LOGIC & CLIENT SCRIPTS
        ======================================================================== -->
+  <dialog id="importPlan" class="card" style="color:var(--text);max-width:96vw;background:var(--bg,#171c26)"></dialog>
   <script src="/static/ui.js?v=__VERSION__"></script>
   <script src="/static/api.js?v=__VERSION__"></script>
   <script src="/static/jobs.js?v=__VERSION__"></script>

@@ -59,35 +59,6 @@ function selectTorrentCard(hash) {
   renderTorrents();
 }
 
-function mapQbitCategoryToMediaType(cat) {
-  if (!cat) return null;
-  const lower = String(cat).trim().toLowerCase();
-  const map = {
-    anime: "anime",
-    аниме: "anime",
-    serials: "tv",
-    serial: "tv",
-    series: "tv",
-    tv: "tv",
-    сериалы: "tv",
-    сериал: "tv",
-    films: "movie",
-    film: "movie",
-    movie: "movie",
-    movies: "movie",
-    кино: "movie",
-    фильмы: "movie",
-    фильм: "movie",
-    mults: "cartoon",
-    mult: "cartoon",
-    cartoons: "cartoon",
-    cartoon: "cartoon",
-    мультфильмы: "cartoon",
-    мультфильм: "cartoon"
-  };
-  return map[lower] || null;
-}
-
 async function handleCreateJobFromTorrent() {
   const hash = State.selectedTorrentHash;
   if (!hash) return;
@@ -96,14 +67,15 @@ async function handleCreateJobFromTorrent() {
 
   const rawName = torrent.name || "";
   const qbitRawCategory = torrent.category || "";
-  const qbitMappedType = mapQbitCategoryToMediaType(qbitRawCategory);
+  let qbitMappedType = null;
 
   let cleanTitle = rawName;
   let detectedType = "movie";
 
   try {
-    const cleanRes = await apiRequest(`/api/clean-title?title=${encodeURIComponent(rawName)}`, {}, true);
+    const cleanRes = await apiRequest(`/api/clean-title?title=${encodeURIComponent(rawName)}&category=${encodeURIComponent(qbitRawCategory)}`, {}, true);
     if (cleanRes.status === "ok") {
+      qbitMappedType = cleanRes.category_type;
       cleanTitle = cleanRes.cleaned_title || cleanTitle;
       detectedType = cleanRes.recommended_media_type || "movie";
     }
@@ -130,6 +102,7 @@ async function handleCreateJobFromTorrent() {
   fd.append("start_episode", 1);
   fd.append("episode_title", "");
   fd.append("season_pack", false);
+  fd.append('review_required', userChoice.review);
 
   const res = await apiRequest("/api/jobs", { method: "POST", body: fd });
   if (res.status === "ok") {
@@ -150,7 +123,15 @@ async function handleDeleteTorrent(targetHash) {
   if (choice === "cancel") return;
 
   const deleteFiles = (choice === "both");
-  await apiRequest(`/api/torrents/${hash}?delete_files=${deleteFiles}`, { method: "DELETE" });
+  const options = {method:'DELETE'};
+  if (deleteFiles) {
+    const {files} = await apiRequest(`/api/torrents/${hash}/files`);
+    const names = files.map(item => item.name);
+    if (!names.length || !window.confirm(`Удалить файлы раздачи (${names.length})?\n${names.join('\n')}`)) return;
+    options.headers = {'Content-Type':'application/json'};
+    options.body = JSON.stringify(names);
+  }
+  await apiRequest(`/api/torrents/${hash}?delete_files=${deleteFiles}`, options);
   Toast.success(deleteFiles ? "Раздача и скачанные файлы удалены" : "Раздача удалена из клиента");
   if (State.selectedTorrentHash === hash) {
     State.selectedTorrentHash = null;
@@ -194,13 +175,15 @@ function renderHistory() {
     const date = h.imported_at ? new Date(h.imported_at).toLocaleString() : "—";
     const mode = h.details?.mode || "normal";
     const modeBadges = {
+      normal_auto_import: '<span class="badge badge-ok">Автоимпорт</span>',
+      selective_staging: '<span class="badge badge-ok">Выборочный</span>',
       confirm_mux: '<span class="badge badge-purple">Muxed</span>',
       skip_mux: '<span class="badge badge-info">Skip Mux</span>',
       normal: '<span class="badge badge-ok">Normal</span>'
     };
 
     const seasonText = h.media_type === "tv" || h.media_type === "anime"
-      ? `S${String(h.season || 1).padStart(2, "0")}E${String(h.episode || 1).padStart(2, "0")}`
+      ? `S${String(h.season ?? 1).padStart(2, "0")}E${String(h.episode ?? 1).padStart(2, "0")}`
       : "—";
 
     return `
@@ -210,9 +193,9 @@ function renderHistory() {
         <td><span class="badge">${escapeHtml(h.media_type || "")}</span></td>
         <td>${seasonText}</td>
         <td>${modeBadges[mode] || `<span class="badge">${escapeHtml(mode)}</span>`}</td>
-        <td><code style="font-size: 11px;">${(h.torrent_hash || "").slice(0, 8)}</code></td>
+        <td><code style="font-size: 11px;">${escapeHtml((h.torrent_hash || "").slice(0, 8))}</code></td>
         <td style="color: var(--muted); font-size: 11px;">
-          ${h.details?.result?.imported ? `Импортировано: ${h.details.result.imported} ф.` : "Готово"}
+          ${h.details?.result?.imported_items?.length ? `<details><summary>Файлов: ${h.details.result.imported_items.length}</summary>${h.details.result.imported_items.map(item => escapeHtml(item.target)).join('<br>')}</details>` : 'Готово'}
         </td>
       </tr>
     `;
@@ -234,7 +217,10 @@ async function fetchDisk() {
 function updateDiskDisplay(d) {
   if (!d) return;
   State.disk = d;
-  $("hdrDiskFree").textContent = `${d.free_text || "—"} св.`;
+  $('diskHeaderWidget').title = `Медиатека: резерв ${formatBytes(d.reserve)}`;
+  $('downloadSpace').textContent = d.downloads?.error ? 'Загрузки: диск недоступен' :
+    `Загрузки: ${formatBytes(d.downloads?.free)} св. · резерв ${formatBytes(d.downloads?.reserve)}`;
+  $("hdrDiskFree").textContent = d.status === 'error' ? 'Медиатека недоступна' : `${d.free_text || "—"} св.`;
   $("hdrDiskTotal").textContent = `из ${d.total_text || "—"}`;
   $("hdrDiskBar").style.width = `${Math.min(Math.max(Number(d.used_percent || 0), 0), 100)}%`;
 }
@@ -272,6 +258,9 @@ function initSSE() {
 
   sse.onerror = () => {
     setRealtimeStatus("reconnecting");
+    $('qbitStatusPill').textContent = 'qBit: данные устарели';
+    $('qbitStatusPill').className = 'qbit-pill offline';
+    $('jobsStale').textContent = 'Связь прервана. Список задач может быть устаревшим.';
   };
 }
 
@@ -305,8 +294,13 @@ function handleSSETick(tick) {
     $("qbitStatusPill").textContent = "qBit: Офлайн";
   }
 
+  if (tick.torrents_updated) {
+    $('qbitStatusPill').title = `Последние данные: ${new Date(tick.torrents_updated * 1000).toLocaleString()}`;
+  }
   // 3. Jobs
-  if (Array.isArray(tick.jobs)) {
+  const lastUpdate = tick.jobs_updated ? new Date(tick.jobs_updated * 1000).toLocaleString() : 'нет данных';
+  $('jobsStale').textContent = Array.isArray(tick.jobs) ? '' : `Задачи недоступны. Последнее обновление: ${lastUpdate}`;
+  if (Array.isArray(tick.jobs) && JSON.stringify(State.jobs) !== JSON.stringify(tick.jobs)) {
     const prevCount = State.jobs.length;
     State.jobs = tick.jobs;
     const countEl = $("navJobsCount");
@@ -334,7 +328,7 @@ function handleSSETick(tick) {
       $("muxStatusBadge").textContent = activeJob.status;
       $("muxReviewNotice").style.display = activeJob.status === "mux_review" ? "block" : "none";
       $("btnConfirmMux").style.display = activeJob.status === "mux_review" ? "inline-flex" : "none";
-      $("btnStartMux").style.display = activeJob.status === "needs_mux" ? "inline-flex" : "none";
+      $("btnStartMux").style.display = ["needs_mux","mux_review"].includes(activeJob.status) ? "inline-flex" : "none";
     }
 
     if (tick.active_mux && tick.active_mux[State.activeMuxJobId]) {

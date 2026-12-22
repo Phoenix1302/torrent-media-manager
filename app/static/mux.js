@@ -5,6 +5,11 @@ function updateMuxJobsList() {
 
   const badge = $("navMuxCount");
   if (badge) badge.textContent = muxJobs.length;
+  if (!muxJobs.some(j => j.id === State.activeMuxJobId)) {
+    State.activeMuxJobId = null;
+    $('muxActiveWorkspace').style.display = 'none';
+    $('muxEmptyPlaceholder').style.display = 'block';
+  }
 
   const container = $("muxJobsList");
   if (!container) return;
@@ -40,7 +45,7 @@ function updateMuxJobsList() {
   }).join("");
 
   // Auto-select first job if none selected
-  if (!State.activeMuxJobId && muxJobs.length) {
+  if (State.currentTab === 'tab-mux' && !State.activeMuxJobId && muxJobs.length) {
     openJobInMuxStudio(muxJobs[0].id);
   }
 }
@@ -65,7 +70,7 @@ async function openJobInMuxStudio(jobId) {
   $("muxReviewNotice").style.display = job.status === "mux_review" ? "block" : "none";
   $("muxResultPath").textContent = `Каталог Result: ${job.mux_result_path || ""}`;
   $("btnConfirmMux").style.display = job.status === "mux_review" ? "inline-flex" : "none";
-  $("btnStartMux").style.display = job.status === "needs_mux" ? "inline-flex" : "none";
+  $("btnStartMux").style.display = ["needs_mux","mux_review"].includes(job.status) ? "inline-flex" : "none";
 
   // Check if job is actively muxing
   $("muxProgressBox").style.display = job.status === "muxing" ? "block" : "none";
@@ -73,7 +78,7 @@ async function openJobInMuxStudio(jobId) {
   // Load track schema
   try {
     const data = await apiRequest(`/api/jobs/${jobId}/tracks`);
-    if (data.status === "ok") {
+    if (data.status === "ok" && State.activeMuxJobId === jobId) {
       initMuxDraftState(jobId, data);
       renderMuxTracks(jobId);
     }
@@ -86,7 +91,15 @@ function initMuxDraftState(jobId, data) {
   const internal = data.internal_tracks || {};
   const external = data.external_tracks || {};
 
+  const saved = data.selected_tracks?.draft;
+  if (saved) {
+    State.muxTrackDrafts[jobId] = saved;
+    return;
+  }
   const draft = {
+    videos: external.videos || [],
+    videoIDs: (internal.video_tracks || []).map(t => t.id),
+    differences: external.differences || [],
     internalAudio: (internal.audio_tracks || []).map(t => ({
       ...t,
       keep: true,
@@ -126,6 +139,33 @@ function renderMuxTracks(jobId) {
 
   // 1. Render Internal Tracks
   const internalContainer = $("internalTracksContainer");
+  let details = $('muxMapping');
+  if (!details) {
+    details = document.createElement('details');
+    details.id = 'muxMapping';
+    internalContainer.before(details);
+  }
+  details.innerHTML = '<summary>Сопоставление по сериям</summary>';
+  for (const diff of draft.differences) {
+    const warning = document.createElement('p');
+    warning.textContent = `Отличается состав дорожек ${diff.video}: ${JSON.stringify(diff.tracks)}`;
+    details.append(warning);
+    details.open = true;
+  }
+  for (const group of [...draft.externalAudio, ...draft.externalSubs]) {
+    group.mapping ||= {};
+    for (const video of draft.videos) {
+      const row = document.createElement('label');
+      row.textContent = `${group.name}: ${video.relative_path}`;
+      const select = document.createElement('select');
+      select.add(new Option('Автоматически', ''));
+      for (const file of group.files) select.add(new Option(file.relative_path, file.relative_path));
+      select.value = group.mapping[video.relative_path] || '';
+      select.onchange = () => { group.mapping[video.relative_path] = select.value; };
+      row.append(select);
+      details.append(row);
+    }
+  }
   let internalHtml = "";
 
   if (!draft.internalAudio.length && !draft.internalSubs.length) {
@@ -142,9 +182,9 @@ function renderMuxTracks(jobId) {
             <div class="track-title-row">
               <span class="badge badge-purple">Audio #${t.id}</span>
               <span class="track-main-name">${escapeHtml(t.name || "Track " + t.id)}</span>
-              <span class="badge">${t.codec || "audio"}</span>
-              <span class="badge">${t.channel_layout || t.channels + " ch"}</span>
-              <span class="badge">${t.language || "und"}</span>
+              <span class="badge">${escapeHtml(t.codec || "audio")}</span>
+              <span class="badge">${escapeHtml(t.channel_layout || t.channels + " ch")}</span>
+              <span class="badge">${escapeHtml(t.language || "und")}</span>
             </div>
           </div>
           <div class="track-controls-col">
@@ -172,8 +212,8 @@ function renderMuxTracks(jobId) {
             <div class="track-title-row">
               <span class="badge badge-info">Sub #${t.id}</span>
               <span class="track-main-name">${escapeHtml(t.name || "Subtitle " + t.id)}</span>
-              <span class="badge">${t.codec || "sub"}</span>
-              <span class="badge">${t.language || "und"}</span>
+              <span class="badge">${escapeHtml(t.codec || "sub")}</span>
+              <span class="badge">${escapeHtml(t.language || "und")}</span>
             </div>
           </div>
           <div class="track-controls-col">
@@ -348,6 +388,7 @@ async function cancelCurrentMux() {
 }
 
 function syncMuxControls(job) {
+  $('muxWarning').textContent = job.error || '';
   $('cancelMux').style.display = job.status === 'muxing' ? 'inline-flex' : 'none';
   $('skipMux').style.display = job.status === 'needs_mux' ? 'inline-flex' : 'none';
   $('muxProgressBox').style.display = job.status === 'muxing' ? 'block' : 'none';
@@ -361,11 +402,13 @@ async function handleStartMux() {
   if (!draft) return;
 
   const payload = {
+    draft,
     keep_internal_audio_ids: draft.internalAudio.filter(t => t.keep).map(t => t.id),
     forced_internal_subtitle_ids: draft.internalSubs.filter(t => t.keep && t.isForced).map(t => t.id),
     keep_internal_subtitle_ids: draft.internalSubs.filter(t => t.keep).map(t => t.id),
     audio: draft.externalAudio.filter(g => g.selected).map(g => ({
       group_id: g.id,
+      mapping: g.mapping || {},
       track_name: g.customName || "RUS Dub",
       language: g.language || "rus",
       is_default: Boolean(g.isDefault),
@@ -373,6 +416,7 @@ async function handleStartMux() {
     })),
     subtitles: draft.externalSubs.filter(g => g.selected).map(g => ({
       group_id: g.id,
+      mapping: g.mapping || {},
       track_name: g.customName || "RUS Sub",
       language: g.language || "rus",
       is_default: Boolean(g.isDefault),
@@ -393,7 +437,7 @@ async function handleStartMux() {
   }
 
   // Compute track ordering
-  const trackOrder = ["0:0"];
+  const trackOrder = draft.videoIDs.map(id => `0:${id}`);
   draft.internalAudio.forEach(t => {
     if (t.keep) trackOrder.push(`0:${t.id}`);
   });
@@ -432,6 +476,11 @@ async function handleStartMux() {
   fetchJobs();
 }
 
+function showImportResult(result) {
+  if (result.status === 'ok') Toast.success('Релиз в медиатеке');
+  else Toast.warn(result.status === 'import_review' ? 'Проверьте план импорта' : 'Импорт ожидает в очереди');
+}
+
 async function skipMuxing(jobId) {
   if (!jobId) return;
   const ok = await Modal.confirm({
@@ -443,8 +492,8 @@ async function skipMuxing(jobId) {
   });
   if (!ok) return;
 
-  await apiRequest(`/api/jobs/${jobId}/skip-mux`, { method: "POST" });
-  Toast.success("Релиз импортирован без склейки");
+  const result = await apiRequest(`/api/jobs/${jobId}/skip-mux`, { method: "POST" });
+  showImportResult(result);
   fetchJobs();
   switchTab("tab-jobs");
 }
@@ -475,8 +524,8 @@ async function confirmMuxImport(jobId) {
   });
   if (!ok) return;
 
-  await apiRequest(`/api/jobs/${jobId}/confirm-mux`, { method: "POST" });
-  Toast.success("Релиз перенесен в медиатеку!");
+  const result = await apiRequest(`/api/jobs/${jobId}/confirm-mux`, { method: "POST" });
+  showImportResult(result);
   fetchJobs();
   switchTab("tab-jobs");
 }

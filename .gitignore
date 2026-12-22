@@ -1,5 +1,7 @@
 # Environment files & Secrets
 .env
+.deploy.lock
+.before-rollback.*/
 *.env
 !.env.example
 
@@ -38,6 +40,7 @@ wheels/
 
 # Testing & Cache
 .pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 .tox/

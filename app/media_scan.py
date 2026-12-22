@@ -1,7 +1,6 @@
 import re
 from pathlib import Path
 
-
 VIDEO_EXTENSIONS = {
     ".mkv",
     ".mp4",
@@ -55,8 +54,12 @@ def is_valid_media_file(path: Path) -> bool:
 
 
 def season_number(path):
-    match = re.search(r'(?i)\b(?:s|season\s*)(\d{1,2})(?:e|\b)', str(path))
-    return int(match[1]) if match else None
+    for part in reversed(Path(path).parts):
+        match = re.search(r'(?i)\b(?:s|season\s*|сезон\s*:?\s*)(\d{1,2})(?:e|\b)', part)
+        match = match or re.search(r'(?i)\b(\d{1,2})(?:x\d{1,3}\b|\s*сезон\b)', part)
+        if match:
+            return int(match[1])
+    return None
 
 
 def parse_episode_number_from_filename(path: Path):
@@ -183,13 +186,18 @@ def group_external_files(root_path: Path, files: list[Path], kind: str):
     fallback = "External Audio" if kind == "audio" else "External Subtitles"
 
     groups = {}
+    used_ids = set()
 
     for path in files:
         group_name = get_group_name(root_path, path, fallback)
 
         if group_name not in groups:
+            group_id = make_group_id(kind, group_name)
+            while group_id in used_ids:
+                group_id += '_2'
+            used_ids.add(group_id)
             groups[group_name] = {
-                "id": make_group_id(kind, group_name),
+                "id": group_id,
                 "kind": kind,
                 "name": group_name,
                 "sample_file": str(path),
