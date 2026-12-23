@@ -159,6 +159,17 @@ def format_eta(seconds: int | float | None):
     return f"{minutes}м"
 
 
+def is_torrent_complete(torrent):
+    if not torrent:
+        return False
+    state = torrent.get("state", "").lower()
+    if state.startswith(
+        ("checking", "moving", "allocating", "meta", "error", "missing", "unknown", "forcedmeta")
+    ):
+        return False
+    return float(torrent.get("progress_raw") or 0) >= 1 and not torrent.get("amount_left")
+
+
 def normalize_torrent(item: dict[str, Any]):
     progress_float = float(item.get("progress", 0) or 0)
     progress_percent = round(progress_float * 100, 1)

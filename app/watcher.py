@@ -9,6 +9,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 import database as db
 import qbit
+from qbit import is_torrent_complete
 from services.categories import media_format
 from services.recognition import recognize
 from config import AUTO_IMPORT_INTERVAL_SECONDS, STAGING_PATH
@@ -32,17 +33,6 @@ from space_manager import (
 scheduler = BackgroundScheduler()
 _tick = Lock()
 log = logging.getLogger(__name__)
-
-
-def is_torrent_complete(torrent):
-    if not torrent:
-        return False
-    state = torrent.get("state", "").lower()
-    if state.startswith(
-        ("checking", "moving", "allocating", "meta", "error", "missing", "unknown", "forcedmeta")
-    ):
-        return False
-    return float(torrent.get("progress_raw") or 0) >= 1 and not torrent.get("amount_left")
 
 
 def build_staging_path(job: dict, torrent: dict):

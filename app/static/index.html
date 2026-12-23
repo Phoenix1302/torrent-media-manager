@@ -57,26 +57,27 @@
 
       <!-- Right Header Widgets -->
       <div class="header-widgets">
-        <!-- Live SSE Realtime Dot -->
-        <div class="realtime-pill" id="realtimeStatus" title="Server-Sent Events: /api/events">
-          <span class="pulse-dot"></span>
-          <span id="realtimeText">Realtime</span>
-        </div>
-
-        <!-- qBittorrent status pill -->
-        <div class="qbit-pill" id="qbitStatusPill">
-          <span>qBit: проверка…</span>
-        </div>
-
-        <!-- Disk Usage Widget -->
-        <div class="disk-widget" id="diskHeaderWidget" title="Хранилище /mnt/main_data/Media">
-          <small id="downloadSpace"></small>
-          <div class="disk-widget-top">
-            <span class="disk-widget-free" id="hdrDiskFree">— TB св.</span>
-            <span class="disk-widget-total" id="hdrDiskTotal">из — TB</span>
+        <div class="header-statuses">
+          <div class="status-pill pending" id="realtimeStatus" title="Автообновление данных">
+            <span id="realtimeText">Подключение…</span>
           </div>
-          <div class="disk-mini-bar">
-            <div class="disk-mini-fill" id="hdrDiskBar"></div>
+          <div class="status-pill pending" id="qbitStatusPill">qBit: проверка…</div>
+        </div>
+
+        <div class="header-storage" role="group" aria-label="Место на дисках">
+          <div class="disk-widget" id="downloadDisk">
+            <span class="disk-widget-name">Загрузки</span>
+            <span class="disk-widget-free">—</span>
+            <div class="disk-mini-bar" aria-hidden="true"><div class="disk-mini-fill"></div></div>
+            <small class="disk-widget-total" hidden></small>
+            <small class="disk-widget-reserve" hidden></small>
+          </div>
+          <div class="disk-widget" id="mediaDisk">
+            <span class="disk-widget-name">Медиатека</span>
+            <span class="disk-widget-free">—</span>
+            <div class="disk-mini-bar" aria-hidden="true"><div class="disk-mini-fill"></div></div>
+            <small class="disk-widget-total" hidden></small>
+            <small class="disk-widget-reserve" hidden></small>
           </div>
         </div>
       </div>
@@ -94,11 +95,11 @@
     <section class="tab-panel active" id="tab-add">
       <div class="grid-2">
         <!-- Left Column: Source Input & Media Metadata Form -->
-        <div class="card">
+        <div class="card release-form">
           <div class="card-header">
             <div>
               <div class="card-title">1. Источник загрузки</div>
-              <div class="card-subtitle">Magnet-ссылка или загрузка .torrent файла</div>
+              <div class="card-subtitle">Вставьте ссылку или выберите файл раздачи</div>
             </div>
           </div>
 
@@ -108,14 +109,14 @@
               <span>🔗 Magnet-ссылка</span>
             </button>
             <button class="toggle-opt-btn" id="btnModeFile" onclick="setAddMode('file')">
-              <span>📁 Загрузка .torrent файла</span>
+              <span>📁 Файл .torrent</span>
             </button>
           </div>
 
           <!-- Mode A: Magnet Input -->
           <div id="paneMagnet">
             <div class="magnet-header-row">
-              <label for="magnetInput">Magnet URI</label>
+              <label for="magnetInput">Magnet-ссылка</label>
               <button class="quick-link-btn" onclick="pasteFromClipboard()">
                 <span>📋 Вставить из буфера</span>
               </button>
@@ -152,13 +153,10 @@
           </div>
 
           <!-- Media Type & Search Parameters -->
-          <div style="margin-top: 14px;">
-            <div class="row">
+          <div class="release-analysis">
+            <div class="row release-fields">
               <div>
-                <div class="media-type-header-row">
-                  <label for="mediaType" style="margin-bottom: 0;">Категория медиа</label>
-                  <span id="mediaTypeRecBadge" class="rec-badge" style="display: none;" onclick="applyMediaTypeRecommendation()"></span>
-                </div>
+                <label for="mediaType">Категория медиа</label>
                 <div class="media-type-select-wrap">
                   <select id="mediaType" onchange="onMediaTypeUserChange()">
                     <option value="movie">🎬 Фильм (movie)</option>
@@ -170,6 +168,7 @@
                     <span id="mediaTypeLockIcon">🔓</span>
                   </button>
                 </div>
+                <button type="button" id="mediaTypeRecBadge" class="rec-badge" style="display: none;" onclick="applyMediaTypeRecommendation()"></button>
               </div>
               <div>
                 <label for="manualQuery">Ручной поиск TMDB</label>
@@ -184,19 +183,29 @@
                 <option value="tv">Сериал / сезон</option>
               </select>
             </div>
-            <div id="recognitionSummary" role="status" hidden></div>
             <!-- Action: Analyze -->
             <button class="btn btn-secondary btn-block" id="btnAnalyze" onclick="handleAnalyze()">
-              <span>🔍 Анализировать и найти метаданные в TMDB</span>
+              <span>🔍 Анализировать релиз</span>
             </button>
+            <div id="recognitionSummary" class="recognition-summary" hidden>
+              <div class="recognition-heading" role="status">
+                <strong id="recognitionTitle"></strong>
+                <span id="recognitionConfidence" class="recognition-confidence"></span>
+                <p id="recognitionWarning" class="recognition-warning" hidden>Проверьте метаданные и формат перед добавлением.</p>
+              </div>
+              <details id="recognitionDetails" hidden>
+                <summary>Детали автоанализа</summary>
+                <p id="recognitionReason"></p>
+              </details>
+            </div>
           </div>
 
           <!-- Section 2: Metadata & Episode Configuration -->
-          <div style="margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--border);">
-            <div class="card-header" style="padding-bottom: 8px; margin-bottom: 14px;">
+          <div class="release-section">
+            <div class="card-header">
               <div>
                 <div class="card-title">2. Именование в медиатеке</div>
-                <div class="card-subtitle">Формирование целевой структуры Plex/Jellyfin</div>
+                <div class="card-subtitle">Название и нумерация файлов для Plex и Jellyfin</div>
               </div>
             </div>
 
@@ -207,11 +216,11 @@
               <div>
                 <label for="year">Год выпуска</label>
                 <input type="text" id="year" inputmode="numeric" placeholder="2023" aria-describedby="yearHint" oninput="editYear()">
-                <small id="yearHint" role="status"></small>
+                <small id="yearHint" class="field-hint" role="status" hidden></small>
               </div>
               <div>
-                <label for="titleFromTmdb">TMDB Заголовок</label>
-                <input type="text" id="titleFromTmdb" placeholder="Автозаполнение" readonly style="opacity: 0.8;">
+                <label for="titleFromTmdb">Название из TMDB</label>
+                <input type="text" id="titleFromTmdb" placeholder="Автозаполнение" readonly>
               </div>
             </div>
 
@@ -237,25 +246,26 @@
 
               <label class="checkbox-row">
                 <input id="seasonPack" type="checkbox">
-                <span>Пакетный импорт (все серии сезона / Season Pack)</span>
+                <span>Импортировать все серии сезона</span>
               </label>
             </div>
           </div>
 
-          <label class="checkbox-row"><input id="reviewRequired" type="checkbox">Проверить имена файлов перед импортом</label>
+          <label class="checkbox-row release-review">
+            <input id="reviewRequired" type="checkbox">
+            <span>Проверить имена файлов перед импортом</span>
+          </label>
           <!-- Section 3: Submit Buttons -->
-          <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);">
+          <div class="release-section release-actions">
             <div class="add-action-buttons">
               <button class="btn btn-success" id="btnAddFull" onclick="handleAddTorrent(false)">
                 <span>📥 Скачать полностью</span>
               </button>
               <button class="btn btn-secondary" id="btnAddSelective" onclick="handleAddTorrent(true)">
-                <span>🎯 Выбрать файлы (Selective)</span>
+                <span>🎯 Выбрать файлы</span>
               </button>
             </div>
-            <div style="margin-top: 10px; display: flex; justify-content: flex-end;">
-              <button class="btn-secondary btn-sm" onclick="resetAddForm()">🧹 Очистить форму</button>
-            </div>
+            <button type="button" class="quick-link-btn" onclick="resetAddForm()">Очистить форму</button>
           </div>
         </div>
 
@@ -288,7 +298,7 @@
             <div class="card-title">Очередь задач автоимпорта</div>
             <div class="card-subtitle">Контроль этапов: загрузка, выбор файлов, склейка mkvmerge и финальный перенос</div>
           </div>
-          <button class="btn-secondary btn-sm" onclick="fetchJobs(true)">🔄 Обновить список</button>
+          <button class="btn-secondary btn-sm" onclick="fetchJobs(true)">Обновить список</button>
         </div>
 
         <div id="jobsStale" role="status" style="color:var(--warning)"></div>
@@ -306,9 +316,9 @@
           <button class="filter-btn" data-filter="error" onclick="filterJobs('error')">❌ Ошибки</button>
         </div>
 
-        <div style="margin-bottom: 16px; padding: 10px 14px; background: rgba(139, 92, 246, 0.08); border: 1px solid rgba(139, 92, 246, 0.25); border-radius: var(--radius-sm); font-size: 13px; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
-          <span>💡 <strong>Завершённые задачи:</strong> после переноса файлов в медиатеку релизы автоматически перемещаются в журнал истории.</span>
-          <button class="btn-secondary btn-sm" onclick="switchTab('tab-history')" style="padding: 4px 10px; font-size: 12px;">📜 Открыть «Историю»</button>
+        <div class="jobs-history-note">
+          <span>Завершённые задачи доступны в истории импорта.</span>
+          <button class="btn-secondary btn-sm" onclick="switchTab('tab-history')">Открыть историю</button>
         </div>
 
         <!-- Jobs list container -->

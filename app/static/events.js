@@ -228,12 +228,25 @@ async function fetchDisk() {
 function updateDiskDisplay(d) {
   if (!d) return;
   State.disk = d;
-  $('diskHeaderWidget').title = `Медиатека: резерв ${formatBytes(d.reserve)}`;
-  $('downloadSpace').textContent = d.downloads?.error ? 'Загрузки: диск недоступен' :
-    `Загрузки: ${formatBytes(d.downloads?.free)} св. · резерв ${formatBytes(d.downloads?.reserve)}`;
-  $("hdrDiskFree").textContent = d.status === 'error' ? 'Медиатека недоступна' : `${d.free_text || "—"} св.`;
-  $("hdrDiskTotal").textContent = `из ${d.total_text || "—"}`;
-  $("hdrDiskBar").style.width = `${Math.min(Math.max(Number(d.used_percent || 0), 0), 100)}%`;
+  renderDiskWidget($('downloadDisk'), d.downloads);
+  renderDiskWidget($('mediaDisk'), d);
+}
+
+function renderDiskWidget(widget, disk) {
+  const available = !disk?.error && disk?.status !== 'error' && Number.isFinite(disk?.free);
+  const free = widget.querySelector('.disk-widget-free');
+  const total = widget.querySelector('.disk-widget-total');
+  const reserve = widget.querySelector('.disk-widget-reserve');
+  const bar = widget.querySelector('.disk-mini-bar');
+  widget.classList.toggle('unavailable', !available);
+  free.textContent = available ? `${formatSizeRu(disk.free)} свободно` : 'Недоступен';
+  total.hidden = !available || !Number.isFinite(disk.total);
+  total.textContent = total.hidden ? '' : `Всего: ${formatSizeRu(disk.total)}`;
+  reserve.hidden = !available || !Number.isFinite(disk.reserve);
+  reserve.textContent = reserve.hidden ? '' : `Резерв: ${formatSizeRu(disk.reserve)}`;
+  bar.hidden = !available;
+  const used = available && disk.total > 0 && Number.isFinite(disk.used) ? 100 * disk.used / disk.total : 0;
+  bar.firstElementChild.style.width = `${Math.min(Math.max(used, 0), 100)}%`;
 }
 
 /* ==========================================================================
@@ -270,7 +283,7 @@ function initSSE() {
   sse.onerror = () => {
     setRealtimeStatus("reconnecting");
     $('qbitStatusPill').textContent = 'qBit: данные устарели';
-    $('qbitStatusPill').className = 'qbit-pill offline';
+    $('qbitStatusPill').className = 'status-pill pending';
     $('jobsStale').textContent = 'Связь прервана. Список задач может быть устаревшим.';
   };
 }
@@ -280,8 +293,14 @@ function setRealtimeStatus(status) {
   const txt = $("realtimeText");
   if (!pill || !txt) return;
 
-  pill.className = `realtime-pill ${status === "reconnecting" ? "reconnecting" : status === "disconnected" ? "disconnected" : ""}`;
-  txt.textContent = status === "connected" ? "Realtime" : status === "reconnecting" ? "Переподключение" : "Офлайн";
+  const states = {
+    connected: ['online', 'Автообновление'],
+    reconnecting: ['pending', 'Переподключение…'],
+    disconnected: ['offline', 'Нет связи'],
+  };
+  const [tone, label] = states[status] || states.disconnected;
+  pill.className = `status-pill ${tone}`;
+  txt.textContent = label;
 }
 
 function handleSSETick(tick) {
@@ -291,8 +310,8 @@ function handleSSETick(tick) {
   // 2. Torrents
   if (Array.isArray(tick.torrents)) {
     State.torrents = tick.torrents;
-    $("qbitStatusPill").className = "qbit-pill";
-    $("qbitStatusPill").textContent = "qBit: Онлайн";
+    $("qbitStatusPill").className = "status-pill online";
+    $("qbitStatusPill").textContent = "qBit: онлайн";
 
     const countEl = $("navTorrentsCount");
     if (countEl) countEl.textContent = tick.torrents.length;
@@ -301,8 +320,8 @@ function handleSSETick(tick) {
       renderTorrents();
     }
   } else {
-    $("qbitStatusPill").className = "qbit-pill offline";
-    $("qbitStatusPill").textContent = "qBit: Офлайн";
+    $("qbitStatusPill").className = "status-pill offline";
+    $("qbitStatusPill").textContent = "qBit: офлайн";
   }
 
   if (tick.torrents_updated) {

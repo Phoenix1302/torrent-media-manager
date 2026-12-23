@@ -66,6 +66,9 @@ function renderJobs() {
     mux_review: { class: "badge-ok", label: "🔍 Проверка Result" }
   };
 
+  const openDetails = new Set([...root.querySelectorAll('.job-note details[open]')].map(
+    details => details.closest('.job-card').dataset.jobId
+  ));
   root.innerHTML = filtered.map(job => {
     const badge = statusBadges[job.status] || { class: "badge", label: job.status };
     const title = escapeHtml(job.plex_title || job.title);
@@ -77,31 +80,51 @@ function renderJobs() {
           <div>
             <div class="job-title">${title}</div>
             <div class="job-meta-row">
-              <span class="badge ${badge.class}">${badge.label}</span>
+              <span class="badge ${badge.class}">${escapeHtml(badge.label)}</span>
               <span>Категория: ${escapeHtml(job.media_type || "")} · ${job.media_format === 'tv' ? 'Сериал' : 'Фильм'}</span>
               ${job.year ? `<span>Год: ${escapeHtml(job.year)}</span>` : ""}
               <span>Hash: <code>${hashSnippet}</code></span>
             </div>
           </div>
 
-          <div style="display: flex; gap: 8px;">
+          <div class="job-actions">
             ${job.status === "needs_mux" || job.status === "mux_review" || job.status === "muxing"
               ? `<button class="btn btn-sm" onclick="openJobInMuxStudio(${job.id})">🎛️ Mux Studio</button>`
               : ""}
+            ${['retry_pending','error'].includes(job.status) ? `<button class="btn btn-sm" onclick="jobAction(${job.id},'retry')">Повторить</button>` : ''}
             <button class="btn-secondary btn-sm" onclick="handleDeleteJob(${job.id})">Удалить</button>
           </div>
         </div>
 
-        ${job.error ? `<div style="color: var(--danger); font-size: 12px; margin-bottom: 8px;">${escapeHtml(job.error)}</div>` : ""}
+        ${renderJobNote(job, openDetails.has(String(job.id)))}
 
-        ${job.progress ? `<p>${job.progress.done_files} из ${job.progress.total_files} файлов · ${formatBytes(job.progress.done_bytes)} из ${formatBytes(job.progress.total_bytes)}</p>` : ''}
+        ${job.progress ? `<div class="job-progress">
+          <span>Импорт файлов: ${job.progress.done_files} из ${job.progress.total_files}</span>
+          <span>${formatSizeRu(job.progress.done_bytes)} из ${formatSizeRu(job.progress.total_bytes)}</span>
+        </div>` : ''}
         ${job.status === 'import_review' ? `<button class="btn" onclick="openImportPlan(${job.id})">План импорта</button>` : ''}
-        ${['retry_pending','error'].includes(job.status) ? `<button class="btn" onclick="jobAction(${job.id},'retry')">Повторить</button>` : ''}
         ${job.status === 'importing' ? `<button class="btn" onclick="jobAction(${job.id},'cancel-import')">Остановить после файла</button>` : ''}
         ${renderJobContextControls(job)}
       </div>
     `;
   }).join("");
+}
+
+function renderJobNote(job, expanded) {
+  if (!job.error) return '';
+  const failed = ['error', 'retry_pending'].includes(job.status);
+  const missingPath = job.error.startsWith('[Errno 2] No such file or directory:');
+  const missingSource =
+    job.error.startsWith('Исходный файл импорта недоступен:') ||
+    job.error.startsWith('Путь qBittorrent недоступен:');
+  if (!failed || (!missingPath && !missingSource)) {
+    return `<p class="job-note${failed ? ' job-note-error' : ''}">${escapeHtml(job.error)}</p>`;
+  }
+  return `<div class="job-note job-note-error">
+    <strong>${missingSource ? 'Исходный файл недоступен' : 'Файл или папка недоступны'}</strong>
+    <p>${missingSource ? 'Проверьте путь к файлу в qBittorrent, затем нажмите «Повторить».' : 'Проверьте доступность указанного пути, затем нажмите «Повторить».'}</p>
+    <details${expanded ? ' open' : ''}><summary>Технические детали</summary><code>${escapeHtml(job.error)}</code></details>
+  </div>`;
 }
 
 async function jobAction(id, action) {

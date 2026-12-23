@@ -40,6 +40,13 @@ function formatBytes(bytes) {
   return `${(n / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
 }
 
+const sizeUnitsRu = {B:'Б', KB:'КБ', MB:'МБ', GB:'ГБ', TB:'ТБ', PB:'ПБ'};
+
+function formatSizeRu(bytes) {
+  const [value, unit] = formatBytes(bytes).split(' ');
+  return `${Number(value).toLocaleString('ru-RU', {maximumFractionDigits: 2})}\u00a0${sizeUnitsRu[unit]}`;
+}
+
 /* ==========================================================================
    TAB ROUTING & SWITCHING
    ========================================================================== */
@@ -215,7 +222,9 @@ function updateYearHint() {
   if (dates.edition_year) hints.push(`Переиздание: ${dates.edition_year}`);
   if (dates.season_year && !$('year').value) hints.push('Уточните год премьеры сериала');
   if (dates.year_confidence === 'low' && $('year').value && State.yearSource !== 'manual') hints.push('Проверьте год');
-  $('yearHint').textContent = hints.filter(Boolean).join(' · ');
+  const hint = $('yearHint');
+  hint.textContent = hints.filter(Boolean).join(' · ');
+  hint.hidden = !hint.textContent;
 }
 
 function resetYear() {
@@ -226,16 +235,24 @@ function resetYear() {
   updateYearHint();
 }
 
-function showRecognition(data) {
+function showRecognition(data, selection = null) {
   const summary = $('recognitionSummary');
   const confidence = {high:'высокая', medium:'средняя', low:'низкая'};
-  summary.hidden = !data.confidence;
+  const level = confidence[data.confidence];
+  summary.hidden = !level && !selection;
   if (summary.hidden) return;
-  const label = data.media_format === 'tv' ? 'Сериал' : 'Фильм';
-  const warning = data.conflict ? 'Проверьте формат перед добавлением. ' : '';
-  summary.textContent = `${warning}${label} · Уверенность: ${confidence[data.confidence]}. ${data.recommendation_reason || ''}`;
-  summary.className = data.conflict ? 'badge-warn' : '';
-  if (data.conflict) $('reviewRequired').checked = true;
+  const format = (selection?.media_type || data.media_format) === 'tv' ? 'Сериал' : 'Фильм';
+  $('recognitionTitle').textContent = selection?.title ? `${selection.title} · ${format}` : format;
+  const badge = $('recognitionConfidence');
+  badge.textContent = selection ? 'Выбрано в TMDB' : `Уверенность: ${level}`;
+  badge.dataset.level = selection ? 'selected' : data.confidence;
+  summary.classList.toggle('has-warning', Boolean(data.conflict));
+  $('recognitionWarning').hidden = !data.conflict;
+  const reason = data.recommendation_reason || '';
+  $('recognitionReason').textContent = reason;
+  $('recognitionDetails').hidden = !reason;
+  $('recognitionDetails').open = false;
+  if (data.conflict && !selection) $('reviewRequired').checked = true;
 }
 
 function resetAddForm() {
@@ -392,7 +409,7 @@ async function handleAnalyze() {
 
           const badge = $("mediaTypeRecBadge");
           if (badge) {
-            badge.textContent = `💡 Рекомендовано: ${recInfo.label}`;
+            badge.textContent = `Применить: ${recInfo.label}`;
             badge.title = "Нажмите, чтобы применить рекомендацию";
             badge.style.display = "inline-flex";
           }
@@ -497,7 +514,11 @@ function selectTmdbCard(index) {
       $('mediaType').value = item.animation ? animation : library;
     }
     onMediaTypeChange(State.formatLocked ? $('mediaFormat').value : item.media_type);
-    $('recognitionSummary').textContent = `Выбрано в TMDB: ${item.title} · ${item.media_type === 'tv' ? 'Сериал' : 'Фильм'}`;
+    const hasAnalysis = !$('recognitionSummary').hidden;
+    showRecognition({
+      conflict: hasAnalysis && !$('recognitionWarning').hidden,
+      recommendation_reason: hasAnalysis ? $('recognitionReason').textContent : '',
+    }, item);
   }
   $("titleFromTmdb").value = item.title || "";
   if (!State.plexEdited) $("plexTitle").value = item.title || "";

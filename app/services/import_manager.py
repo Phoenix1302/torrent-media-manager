@@ -2,14 +2,18 @@
 
 import json
 import logging
+import stat as file_stat
 import time
 from contextlib import closing
 from pathlib import Path
 from threading import Lock
 
+import requests
+
 import config
 import database as db
 import importer
+import qbit
 from services import staging
 from services.categories import media_format
 from space_manager import MediaSpaceError, check_media
@@ -178,6 +182,61 @@ def edit_plan(job, revision, edits, confirm):
             conn.execute("UPDATE import_jobs SET status='resume_import',error='' WHERE id=?", (jid,))
 
 
+def can_refresh_source(plan):
+    return (
+        plan["mode"] == "normal_auto_import"
+        and not plan["stage"]
+        and len(plan["items"]) == 1
+        and plan["items"][0]["source_inode"] not in (None, "", "0")
+    )
+
+
+def resolve_planned_source(job, plan, item):
+    source = Path(item["source"])
+    try:
+        return source, source.stat()
+    except FileNotFoundError as exc:
+        missing = FileNotFoundError(f"Исходный файл импорта недоступен: {source}")
+        if not can_refresh_source(plan):
+            raise missing from exc
+
+    # qBittorrent can rename the completed file out of its temporary directory.
+    try:
+        torrent = qbit.get_torrent_by_hash(job["torrent_hash"])
+    except (requests.RequestException, RuntimeError) as exc:
+        raise OSError(f"Не удалось уточнить путь в qBittorrent: {exc}") from exc
+    if not qbit.is_torrent_complete(torrent) or not torrent.get("content_path"):
+        raise missing
+    current = Path(torrent["content_path"])
+    if not current.is_absolute() or current == source or current.name != source.name:
+        raise missing
+    try:
+        observed = current.lstat()
+        # Schema 4 stores the inode but not st_dev. Require the original directory.
+        old_device = source.parent.stat().st_dev
+    except FileNotFoundError as exc:
+        raise missing from exc
+    if (
+        not file_stat.S_ISREG(observed.st_mode)
+        or observed.st_dev != old_device
+        or str(observed.st_ino) != item["source_inode"]
+        or observed.st_mtime_ns != item["modified"]
+        or observed.st_size != item["size"]
+        or (torrent.get("size") and torrent["size"] != observed.st_size)
+    ):
+        raise missing
+    with closing(db.get_conn()) as conn, conn:
+        changed = conn.execute(
+            """UPDATE import_files SET source=? WHERE job_id=? AND position=? AND source=?
+               AND job_id IN (SELECT id FROM import_jobs JOIN import_plans ON job_id=id
+                              WHERE status='importing' AND cancel_requested=0 AND revision=?)""",
+            (str(current), job["id"], item["position"], item["source"], plan["revision"]),
+        )
+        if not changed.rowcount:
+            raise ValueError("Импорт остановлен или план изменён. Проверьте задачу перед повтором")
+    return current, observed
+
+
 def execute_plan(job):
     jid = job["id"]
     plan = read_plan(jid)
@@ -192,8 +251,8 @@ def execute_plan(job):
         for item in items:
             if db.get_job_by_id(jid)["cancel_requested"]:
                 raise ValueError("Импорт остановлен. Для продолжения нажмите «Повторить»")
-            src, dst = Path(item["source"]), Path(item["target"])
-            stat = src.stat()
+            src, stat = resolve_planned_source(job, plan, item)
+            dst = Path(item["target"])
             if (stat.st_size, stat.st_mtime_ns) != (item["size"], item["modified"]) or (
                 item["source_inode"] and str(stat.st_ino) != item["source_inode"]
             ):
@@ -250,10 +309,13 @@ def execute_plan(job):
     except MediaSpaceError as exc:
         db.set_job_status_by_id(jid, "queued_media", str(exc))
         return {"status": "queued_media"}
-    except (ValueError, FileExistsError, FileNotFoundError) as exc:
+    except (ValueError, FileExistsError) as exc:
         db.set_job_status_by_id(jid, "error", str(exc))
         raise
     except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not can_refresh_source(plan):
+            db.set_job_status_by_id(jid, "error", str(exc))
+            raise
         db.retry_transient(dict(job, status="resume_import"), str(exc))
         return {"status": db.get_job_by_id(jid)["status"], "message": str(exc)}
     run_cleanup()

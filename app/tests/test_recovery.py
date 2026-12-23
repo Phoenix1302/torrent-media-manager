@@ -420,6 +420,136 @@ def test_restart_after_publish_before_journal(tmp_path, monkeypatch):
     assert len(db.list_history()) == 1
 
 
+def interrupted_movie(tmp_path, monkeypatch, method="copy"):
+    incomplete = tmp_path / "InComplete"
+    incomplete.mkdir()
+    source = incomplete / "Film.mkv"
+    source.write_bytes(b"movie")
+    current = tmp_path / source.name
+    jid = db.upsert_job("abc", "movie", "Film", "Film", initial_status="importing")
+    monkeypatch.setattr(config, "IMPORT_MODE", method)
+    monkeypatch.setattr(config, "DELETE_SOURCE_AFTER_IMPORT", False)
+    with monkeypatch.context() as m:
+        m.setattr(importer, "import_file", Mock(side_effect=SystemExit))
+        with pytest.raises(SystemExit):
+            manager.create_plan(db.get_job_by_id(jid), source, "normal_auto_import")
+    target = Path(manager.read_plan(jid)["items"][0]["target"])
+    db.set_job_status_by_id(jid, "error", "No such file or directory")
+    db.init_db()
+    source.rename(current)
+    torrent = dict(hash="abc", content_path=str(current), state="uploading", progress_raw=1, amount_left=0, size=5)
+    lookup = Mock(return_value=torrent)
+    monkeypatch.setattr(qbit, "get_torrent_by_hash", lookup)
+    return jid, source, current, target, lookup
+
+
+@pytest.mark.parametrize("method", ["copy", "move", "hardlink"])
+def test_retry_after_qbit_move(tmp_path, monkeypatch, method):
+    jid, source, current, target, lookup = interrupted_movie(tmp_path, monkeypatch, method)
+    client = TestClient(main.app)
+    assert client.post(f"/api/jobs/{jid}/retry").status_code == 200
+    lookup.assert_called_once_with("abc")
+    assert target.read_bytes() == b"movie" and not source.exists()
+    assert current.exists() == (method != "move")
+    if method == "hardlink":
+        assert target.samefile(current)
+    db.init_db()
+    watcher.run_auto_import_once()
+    assert client.post(f"/api/jobs/{jid}/retry").status_code == 409
+    assert len(db.list_history()) == 1 and not db.list_jobs()
+    imported = db.list_history()[0]["details"]["result"]["imported_items"]
+    assert len(imported) == 1 and imported[0]["source"] == str(current)
+
+
+@pytest.mark.parametrize("case", [
+    "moving", "incomplete", "different_inode", "changed", "symlink", "missing", "directory",
+    "no_parent", "no_path", "size_mismatch", "offline",
+])
+def test_retry_rejects_unverified_source(tmp_path, monkeypatch, case):
+    jid, source, current, target, lookup = interrupted_movie(tmp_path, monkeypatch)
+    torrent = lookup.return_value
+    if case == "different_inode":
+        original = current.rename(tmp_path / "other")
+        importer.shutil.copy2(original, current)
+    elif case == "changed":
+        modified = current.stat().st_mtime_ns + 10**9
+        os.utime(current, ns=(modified, modified))
+    elif case == "symlink":
+        original = current.rename(tmp_path / "other")
+        current.symlink_to(original)
+    elif case == "directory":
+        current.rename(tmp_path / "other")
+        current.mkdir()
+    elif case == "no_parent":
+        source.parent.rmdir()
+    elif case == "no_path":
+        torrent.update(content_path="", name=current.name, save_path=str(tmp_path))
+    elif case == "moving":
+        torrent["state"] = "moving"
+    elif case == "incomplete":
+        torrent.update(progress_raw=0.99, amount_left=1)
+    elif case == "size_mismatch":
+        torrent["size"] += 1
+    elif case == "offline":
+        lookup.side_effect = RuntimeError("offline")
+    elif case == "missing":
+        lookup.return_value = None
+    assert TestClient(main.app).post(f"/api/jobs/{jid}/retry").status_code == 200
+    lookup.assert_called_once_with("abc")
+    assert not target.exists() and not db.list_history() and current.exists()
+    assert manager.read_plan(jid)["items"][0]["source"] == str(source)
+    assert db.get_job_by_id(jid)["status"] == "retry_pending"
+
+
+def test_relocated_source_persisted_before_publication(tmp_path, monkeypatch):
+    jid, source, current, target, lookup = interrupted_movie(tmp_path, monkeypatch)
+    monkeypatch.setattr(config, "JOB_RETRY_DELAY_SECONDS", 0)
+    with monkeypatch.context() as m:
+        m.setattr(importer, "import_file", Mock(side_effect=FileNotFoundError(current)))
+        assert TestClient(main.app).post(f"/api/jobs/{jid}/retry").status_code == 200
+    assert db.get_job_by_id(jid)["status"] == "retry_pending"
+    assert manager.read_plan(jid)["items"][0]["source"] == str(current)
+    assert not source.exists() and not target.exists() and not db.list_history()
+    db.init_db()
+    watcher.run_auto_import_once()
+    lookup.assert_called_once_with("abc")
+    assert target.read_bytes() == current.read_bytes() and len(db.list_history()) == 1
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_missing_staged_or_multi_file_source_never_relocated(tmp_path, monkeypatch, staged):
+    folder = season(tmp_path, 1 if staged else 2)
+    j = job(initial_status="importing")
+    with monkeypatch.context() as m:
+        m.setattr(importer, "import_file", Mock(side_effect=SystemExit))
+        with pytest.raises(SystemExit):
+            manager.create_plan(j, folder, "selective_staging" if staged else "normal_auto_import", folder if staged else None)
+    source = folder / "S01E01.mkv"
+    current = source.rename(tmp_path / source.name)
+    lookup = Mock()
+    monkeypatch.setattr(qbit, "get_torrent_by_hash", lookup)
+    db.init_db()
+    manager.resume_pending()
+    lookup.assert_not_called()
+    assert current.exists() and not db.list_history() and not (tmp_path / "shows").exists()
+    assert db.get_job_by_id(j["id"])["status"] == "error"
+
+
+def test_cancel_during_qbit_lookup(tmp_path, monkeypatch):
+    jid, source, current, target, lookup = interrupted_movie(tmp_path, monkeypatch, "move")
+    client = TestClient(main.app)
+
+    def cancel(key):
+        assert client.post(f"/api/jobs/{jid}/cancel-import").status_code == 200
+        return lookup.return_value
+
+    lookup.side_effect = cancel
+    assert client.post(f"/api/jobs/{jid}/retry").status_code == 200
+    assert db.get_job_by_id(jid)["status"] == "error"
+    assert manager.read_plan(jid)["items"][0]["source"] == str(source)
+    assert current.exists() and not target.exists() and not db.list_history()
+
+
 def test_replaced_source_before_retry(tmp_path, monkeypatch):
     source = season(tmp_path, 1)
     with monkeypatch.context() as m:
