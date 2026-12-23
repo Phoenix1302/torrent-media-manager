@@ -244,6 +244,53 @@ def test_recheck_before_publication(tmp_path, monkeypatch, state):
     assert not db.list_history() and db.list_jobs()[0]["status"] == "waiting"
 
 
+@pytest.mark.parametrize("layout", ["configured", "custom", "missing", "folder", "no_content"])
+def test_wait_for_qbit_final_location(tmp_path, monkeypatch, layout):
+    pending = tmp_path / "InComplete"
+    final = tmp_path / "Complete" / "Movies"
+    pending.mkdir()
+    final.mkdir(parents=True)
+    source = pending / "Film.mkv"
+    if layout == "folder":
+        source = pending / "Film"
+        source.mkdir()
+        (source / "Film.mkv").write_bytes(b"movie")
+    else:
+        source.write_bytes(b"movie")
+    completed = final / source.name
+    monkeypatch.setattr(config, "DELETE_SOURCE_AFTER_IMPORT", False)
+    monkeypatch.setattr(config, "QBIT_INCOMPLETE_PATH", str(pending if layout != "custom" else tmp_path / "temp"))
+    monkeypatch.setattr(config, "QBIT_COMPLETE_PATH", str(final.parent))
+    jid = db.upsert_job("abc", "movie", "Film", "Film")
+    torrent = dict(hash="abc", name=source.name, state="uploading", progress_raw=1, amount_left=0,
+                   content_path=str(source), download_path=str(pending), save_path=str(final), size=5)
+    if layout == "configured":
+        torrent.update(download_path="", save_path="")
+    if layout == "no_content":
+        torrent["content_path"] = ""
+    if layout in ("missing", "no_content"):
+        source.rename(completed)
+    monkeypatch.setattr(qbit, "list_torrents", lambda: [torrent])
+    monkeypatch.setattr(qbit, "get_torrent_by_hash", lambda key: torrent)
+    files = Mock(return_value=[dict(index=0, name="Film/Film.mkv", selected=True, is_downloaded=True, size=5)])
+    monkeypatch.setattr(qbit, "list_torrent_files_no_pause", files)
+    for _ in range(config.JOB_RETRY_LIMIT + 1):
+        watcher.run_auto_import_once()
+        waiting = db.get_job_by_id(jid)
+        assert waiting["status"] == "waiting" and waiting["attempts"] == 0
+        assert "qBittorrent" in waiting["error"] and not manager.read_plan(jid)
+    files.assert_not_called()
+    assert not db.list_history() and not (tmp_path / "movies").exists()
+    if source.exists():
+        source.rename(completed)
+    torrent["content_path"] = str(completed)
+    watcher.run_auto_import_once()
+    watcher.run_auto_import_once()
+    assert not db.list_jobs() and len(db.list_history()) == 1
+    item = db.list_history()[0]["details"]["result"]["imported_items"][0]
+    assert Path(item["source"]).is_relative_to(final) and Path(item["target"]).read_bytes() == b"movie"
+
+
 def test_magnet_identity():
     parse = downloads.extract_info_hash_from_magnet
     key = "abcdef01" * 5
@@ -498,7 +545,26 @@ def test_retry_rejects_unverified_source(tmp_path, monkeypatch, case):
     lookup.assert_called_once_with("abc")
     assert not target.exists() and not db.list_history() and current.exists()
     assert manager.read_plan(jid)["items"][0]["source"] == str(source)
-    assert db.get_job_by_id(jid)["status"] == "retry_pending"
+    expected = "resume_import" if case == "moving" else "retry_pending"
+    assert db.get_job_by_id(jid)["status"] == expected
+
+
+def test_old_plan_waits_even_while_incomplete_file_exists(tmp_path, monkeypatch):
+    jid, source, current, target, lookup = interrupted_movie(tmp_path, monkeypatch, "move")
+    current.rename(source)
+    monkeypatch.setattr(config, "QBIT_INCOMPLETE_PATH", str(source.parent))
+    lookup.return_value.update(content_path=str(source), save_path=str(current.parent))
+    assert TestClient(main.app).post(f"/api/jobs/{jid}/retry").status_code == 200
+    assert source.exists() and not target.exists() and not db.list_history()
+    assert db.get_job_by_id(jid)["status"] == "resume_import"
+    source.rename(current)
+    watcher.run_auto_import_once()
+    assert current.exists() and not target.exists() and not db.list_history()
+    lookup.return_value["content_path"] = str(current)
+    db.init_db()
+    watcher.run_auto_import_once()
+    assert target.read_bytes() == b"movie" and not current.exists()
+    assert len(db.list_history()) == 1 and not db.list_jobs()
 
 
 def test_relocated_source_persisted_before_publication(tmp_path, monkeypatch):

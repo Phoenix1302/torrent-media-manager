@@ -193,21 +193,27 @@ def can_refresh_source(plan):
 
 def resolve_planned_source(job, plan, item):
     source = Path(item["source"])
+    temporary = plan["mode"] == "normal_auto_import" and not plan["stage"] and importer.in_incomplete_folder(source)
     try:
-        return source, source.stat()
-    except FileNotFoundError as exc:
-        missing = FileNotFoundError(f"Исходный файл импорта недоступен: {source}")
-        if not can_refresh_source(plan):
-            raise missing from exc
+        if not temporary:
+            return source, source.stat()
+    except FileNotFoundError:
+        pass
+    missing = FileNotFoundError(f"Исходный файл импорта недоступен: {source}")
+    if not can_refresh_source(plan):
+        raise missing
 
     # qBittorrent can rename the completed file out of its temporary directory.
     try:
         torrent = qbit.get_torrent_by_hash(job["torrent_hash"])
     except (requests.RequestException, RuntimeError) as exc:
         raise OSError(f"Не удалось уточнить путь в qBittorrent: {exc}") from exc
+    if torrent and torrent.get("state", "").lower().startswith("moving"):
+        raise importer.DownloadPending("qBittorrent переносит файлы в конечную папку")
     if not qbit.is_torrent_complete(torrent) or not torrent.get("content_path"):
         raise missing
     current = Path(torrent["content_path"])
+    importer.check_download_location(torrent, current)
     if not current.is_absolute() or current == source or current.name != source.name:
         raise missing
     try:
@@ -306,6 +312,10 @@ def execute_plan(job):
         elif items[0]["episode_title"].strip():
             job = dict(job, plex_title=items[0]["episode_title"].strip())
         db.record_import_history(job, details, finish=True, cleanup=cleanup)
+    except importer.DownloadPending as exc:
+        # Keep the saved assignments and recheck on the next watcher tick.
+        db.set_job_status_by_id(jid, "resume_import", str(exc))
+        return {"status": "resume_import", "message": str(exc)}
     except MediaSpaceError as exc:
         db.set_job_status_by_id(jid, "queued_media", str(exc))
         return {"status": "queued_media"}

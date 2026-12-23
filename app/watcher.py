@@ -13,7 +13,7 @@ from qbit import is_torrent_complete
 from services.categories import media_format
 from services.recognition import recognize
 from config import AUTO_IMPORT_INTERVAL_SECONDS, STAGING_PATH
-from importer import resolve_download_path, same_contents
+from importer import DownloadPending, resolve_download_path, same_contents
 from contextlib import closing
 import time
 from services import staging
@@ -126,7 +126,11 @@ def process_completed(job, torrent):
     if stage:
         source = stage
     else:
-        source = resolve_download_path(torrent)
+        try:
+            source = resolve_download_path(torrent)
+        except DownloadPending as exc:
+            db.set_job_status_by_id(jid, "waiting", str(exc))
+            return
         if source.is_file() and torrent.get("size") and source.stat().st_size != torrent["size"]:
             db.set_job_status_by_id(jid, "waiting", "Размер файла не совпадает с qBittorrent")
             return

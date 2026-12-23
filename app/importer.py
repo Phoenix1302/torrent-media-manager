@@ -5,6 +5,7 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
+import config
 from services.years import plex_title
 
 from config import (
@@ -92,11 +93,46 @@ def sync_directory(directory):
         os.close(fd)
 
 
+class DownloadPending(Exception):
+    """qBittorrent has finished downloading but has not confirmed the final location."""
+
+
+def in_incomplete_folder(path: Path) -> bool:
+    if not config.QBIT_INCOMPLETE_PATH:
+        return False
+    temporary = Path(config.QBIT_INCOMPLETE_PATH).resolve()
+    if not path.resolve().is_relative_to(temporary):
+        return False
+    # A single shared directory, or a final subdirectory inside the download root.
+    if config.QBIT_COMPLETE_PATH:
+        final = Path(config.QBIT_COMPLETE_PATH).resolve()
+        if final.is_relative_to(temporary) and path.resolve().is_relative_to(final):
+            return False
+    return True
+
+
+def check_download_location(torrent: dict, path: Path):
+    # save_path is per torrent (including category overrides). download_path may
+    # remain set even when the move has already finished.
+    save = torrent.get("save_path")
+    download = torrent.get("download_path")
+    if in_incomplete_folder(path):
+        raise DownloadPending(f"Ожидание переноса из временной папки qBittorrent: {path}")
+    if save and not path.resolve().is_relative_to(Path(save).resolve()):
+        raise DownloadPending(f"Ожидание переноса qBittorrent в {save}. Текущий путь: {path}")
+    if download:
+        temporary = Path(download).resolve()
+        final = Path(save or config.QBIT_COMPLETE_PATH).resolve()
+        if path.resolve().is_relative_to(temporary) and not final.is_relative_to(temporary):
+            raise DownloadPending(f"Ожидание переноса из временной папки qBittorrent: {path}")
+
+
 def resolve_download_path(torrent: dict):
     content_path = torrent.get("content_path")
 
     if content_path:
         path = Path(content_path)
+        check_download_location(torrent, path)
         if not path.exists():
             # A missing mount must not redirect a move to a namesake in WATCH_PATH.
             raise FileNotFoundError(f'Путь qBittorrent недоступен: {path}')
@@ -108,6 +144,10 @@ def resolve_download_path(torrent: dict):
         raise RuntimeError("Torrent name is empty")
 
     fallback = Path(torrent.get('save_path') or WATCH_PATH) / name
+
+    if torrent.get("download_path") and Path(torrent["download_path"]).resolve() != fallback.parent.resolve():
+        raise DownloadPending("Ожидание подтверждения конечного пути от qBittorrent")
+    check_download_location(torrent, fallback)
 
     if fallback.exists():
         return fallback
