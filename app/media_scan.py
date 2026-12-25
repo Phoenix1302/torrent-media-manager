@@ -44,7 +44,7 @@ def is_sample_file(path: Path) -> bool:
 
 
 def is_extra(path):
-    return bool(re.search(r'(?i)\b(?:sample|trailers?|extras?|bonus|трейлеры?|сэмпл|бонусы?)\b',
+    return bool(re.search(r'(?i)\b(?:sample|trailers?|extras?|bonus|creditless|openings?|endings?|op|ed|трейлеры?|сэмпл|бонусы?|опенинги?|эндинги?)\b',
                           str(path).replace('_', ' ')))
 
 
@@ -91,6 +91,7 @@ def parse_episode_number_from_filename(path: Path, *, allow_numeric=True):
         r"\b\d{1,2}x(?P<ep>\d{1,4})\b",
         r"\b(?:episode|ep|e|серия)\s*:?\s*(?P<ep>\d{1,4})\b",
         r"\b(?P<ep>\d{1,4})\s*серия\b",
+        r"\s[-–—]\s*(?P<ep>\d{1,3})(?:\s|$)",
     ]
     if allow_numeric:
         patterns.append(r"^\s*(?P<ep>\d{1,3})(?:\s|-|$)")

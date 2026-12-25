@@ -14,7 +14,7 @@ import main
 import muxer
 import qbit
 import watcher
-from media_scan import scan_release
+from media_scan import parse_episode_number_from_filename, scan_release
 from services import import_manager as manager, staging
 from services.recognition import recognize
 from torrent_parser import bencode
@@ -150,6 +150,23 @@ def test_extras_agree(tmp_path, folder):
     assert recognize('Show', files)['video_count'] == scan_release(stage)['video_count'] == 1
     result = manager.create_plan(job(), stage, 'normal_auto_import')
     assert result['result']['imported'] == 1
+
+
+def test_mux_scan_excludes_opening_and_ending_clips_and_parses_series_number(tmp_path):
+    for episode in range(1, 38):
+        (tmp_path / f'[SOFCJ-Raws] Death Note - {episode:02} (BDRip).mkv').touch()
+    extras = tmp_path / 'Creditless OP-ED'
+    extras.mkdir()
+    for kind, episode in [('ED', 1), ('ED', 20), ('ED', 37),
+                          ('OP', 1), ('OP', 8), ('OP', 12), ('OP', 20)]:
+        (extras / f'[SOFCJ-Raws] Death Note {kind} - {episode:02} [EP].mkv').touch()
+
+    scan = scan_release(tmp_path)
+
+    assert scan['video_count'] == 37
+    assert parse_episode_number_from_filename(
+        Path('[SOFCJ-Raws] Death Note - 01 (BDRip).mkv')
+    ) == 1
 
 
 @pytest.mark.parametrize('kind', ['magnet', 'torrent'])
