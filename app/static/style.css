@@ -2195,12 +2195,22 @@
       }
       .mux-action-bar {
         flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+      .mux-action-bar > .mux-action-group {
+        flex: 0 0 auto;
+        width: 100%;
+        align-items: stretch;
       }
       .mux-action-bar > .mux-action-group:last-child {
         justify-content: stretch;
       }
       .mux-action-bar button {
-        flex: 1 1 100%;
+        flex: 0 1 auto;
+        width: 100%;
+        min-height: 48px;
+        padding: 10px 14px;
       }
       .mux-progress-box {
         padding: 14px 12px;

@@ -1,4 +1,4 @@
-# Torrent Media Manager (v1.3.2)
+# Torrent Media Manager (v1.3.3)
 
 Веб-приложение для автоматизации загрузок через qBittorrent, глубокого анализа аудио/субтитров и распределения медиатеки по структуре папок Plex, Jellyfin и Emby.
 
@@ -47,7 +47,7 @@
                                   │ HTTP / SSE
                                   ▼
                 ┌───────────────────────────────────┐
-                │        FastAPI Core (v1.3.2)      │
+                │        FastAPI Core (v1.3.3)      │
                 │   - Bencode Torrent Parser        │
                 │   - MediaInspector (mkvmerge -J)  │
                 │   - Async Mux Worker + Tracker    │
@@ -61,6 +61,12 @@
 ```
 
 ---
+
+## Обновление до 1.3.3
+
+В версии 1.3.3 добавлены адаптивное мобильное меню разделов и перестройка Mux Studio для узких экранов. Исправлено растягивание кнопок действий Mux Studio по высоте на мобильных устройствах. Импорт ждёт, пока qBittorrent подтвердит перенос завершённого файла в конечный каталог.
+
+Переходы и раскладка проверены в Chromium на ширинах 320–1920 px. Для обновления существующей установки запустите `bash deploy.sh update` из каталога репозитория.
 
 ## Обновление до 1.3.2
 
@@ -150,12 +156,12 @@ sudo bash deploy.sh rollback /путь/к/резервной-копии
 
 Запуск тестового набора внутри Podman:
 ```bash
-podman build --target test -t localhost/tmm-check:1.3.2 -f Containerfile .
-podman run --rm --network none localhost/tmm-check:1.3.2
+podman build --target test -t localhost/tmm-check:1.3.3 -f Containerfile .
+podman run --rm --network none localhost/tmm-check:1.3.3
 podman build -t localhost/tmm-runtime -f Containerfile .
 podman run --rm -i --network none localhost/tmm-runtime python - < integration/runtime.py
-podman build --pull=never -t localhost/tmm-integration:1.3.2 -f integration/Containerfile integration
-test_image=localhost/tmm-integration:1.3.2
+podman build --pull=never -t localhost/tmm-integration:1.3.3 -f integration/Containerfile integration
+test_image=localhost/tmm-integration:1.3.3
 podman run --rm --network none -v "$PWD:/src:ro" -w /src/app "$test_image" python ../integration/smoke.py
 podman run --rm --network none -v "$PWD:/src:ro" -w /src/app "$test_image" python ../integration/crash.py
 podman run --rm --network none -v "$PWD:/src:ro" -w /src "$test_image" python integration/migration.py
