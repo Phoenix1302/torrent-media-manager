@@ -5,6 +5,7 @@ function updateMuxJobsList() {
 
   const badge = $("navMuxCount");
   if (badge) badge.textContent = muxJobs.length;
+  updateMobileNavCount("mobileNavMux", "🎛️ Mux Studio", muxJobs.length);
   if (!muxJobs.some(j => j.id === State.activeMuxJobId)) {
     State.activeMuxJobId = null;
     $('muxActiveWorkspace').style.display = 'none';
@@ -32,7 +33,9 @@ function updateMuxJobsList() {
     const s = statusMap[job.status] || { class: "badge", text: job.status };
 
     return `
-      <div class="mux-job-item ${isSelected ? "selected" : ""}" onclick="openJobInMuxStudio(${job.id})">
+      <div class="mux-job-item ${isSelected ? "selected" : ""}" role="button" tabindex="0"
+        onclick="openJobInMuxStudio(${job.id})"
+        onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openJobInMuxStudio(${job.id})}">
         <div style="font-weight: 700; font-size: 13px; color: var(--text-bright); margin-bottom: 4px;">
           ${escapeHtml(job.plex_title || job.title)}
         </div>
@@ -156,6 +159,7 @@ function renderMuxTracks(jobId) {
     group.mapping ||= {};
     for (const video of draft.videos) {
       const row = document.createElement('label');
+      row.className = 'mux-mapping-row';
       row.textContent = `${group.name}: ${video.relative_path}`;
       const select = document.createElement('select');
       select.add(new Option('Автоматически', ''));
@@ -255,7 +259,7 @@ function renderMuxTracks(jobId) {
               <span class="badge badge-ok">Внешнее Аудио</span>
               <span class="track-main-name">${escapeHtml(g.name || "External Audio")} (${g.file_count || 1} ф.)</span>
             </div>
-            <div style="display: flex; gap: 8px; margin-top: 6px; align-items: center; flex-wrap: wrap;">
+            <div class="track-custom-fields">
               <input type="text" style="max-width: 180px; margin: 0; padding: 6px 10px; font-size: 12px;"
                 value="${escapeHtml(g.customName)}" placeholder="Имя дорожки"
                 oninput="updateTrackProp(${jobId}, 'externalAudio', ${i}, 'customName', this.value)">
@@ -301,7 +305,7 @@ function renderMuxTracks(jobId) {
               <span class="badge badge-info">Внешние Субтитры</span>
               <span class="track-main-name">${escapeHtml(g.name || "External Subtitles")} (${g.file_count || 1} ф.)</span>
             </div>
-            <div style="display: flex; gap: 8px; margin-top: 6px; align-items: center; flex-wrap: wrap;">
+            <div class="track-custom-fields">
               <input type="text" style="max-width: 180px; margin: 0; padding: 6px 10px; font-size: 12px;"
                 value="${escapeHtml(g.customName)}" placeholder="Имя дорожки"
                 oninput="updateTrackProp(${jobId}, 'externalSubs', ${i}, 'customName', this.value)">

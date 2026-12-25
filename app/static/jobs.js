@@ -29,6 +29,7 @@ function renderJobs() {
   const countEl = $("navJobsCount");
   const allJobs = State.jobs;
   if (countEl) countEl.textContent = allJobs.length;
+  updateMobileNavCount("mobileNavJobs", "📋 Задачи импорта", allJobs.length);
 
   let filtered = allJobs;
   if (State.filterJobsStatus !== "all") {

@@ -14,6 +14,7 @@ function renderTorrents() {
   const countEl = $("navTorrentsCount");
   const items = State.torrents;
   if (countEl) countEl.textContent = items.length;
+  updateMobileNavCount("mobileNavTorrents", "⬇️ Раздачи qBit", items.length);
 
   if (!items.length) {
     root.innerHTML = `<div style="text-align: center; color: var(--muted); padding: 40px;">Активных раздач нет.</div>`;
@@ -28,7 +29,9 @@ function renderTorrents() {
     const upspeed = t.upspeed ? `↑ ${formatBytes(t.upspeed)}/s` : "";
 
     return `
-      <div class="torrent-card ${isSelected ? "selected" : ""}" onclick="selectTorrentCard('${escapeHtml(t.hash)}')">
+      <div class="torrent-card ${isSelected ? "selected" : ""}" role="button" tabindex="0"
+        onclick="selectTorrentCard('${escapeHtml(t.hash)}')"
+        onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectTorrentCard('${escapeHtml(t.hash)}')}">
         <div class="torrent-title">${escapeHtml(t.name)}</div>
         <div class="torrent-meta">
           <span class="badge badge-purple">${escapeHtml(t.state || "unknown")}</span>
@@ -169,6 +172,7 @@ function renderHistory() {
   const items = State.history;
   const countEl = $("navHistoryCount");
   if (countEl) countEl.textContent = items.length;
+  updateMobileNavCount("mobileNavHistory", "📜 История", items.length);
 
   if (!items.length) {
     tbody.innerHTML = `
@@ -315,6 +319,7 @@ function handleSSETick(tick) {
 
     const countEl = $("navTorrentsCount");
     if (countEl) countEl.textContent = tick.torrents.length;
+    updateMobileNavCount("mobileNavTorrents", "⬇️ Раздачи qBit", tick.torrents.length);
 
     if (State.currentTab === "tab-torrents" && !State.selectedTorrentHash) {
       renderTorrents();
@@ -333,8 +338,9 @@ function handleSSETick(tick) {
   if (Array.isArray(tick.jobs) && JSON.stringify(State.jobs) !== JSON.stringify(tick.jobs)) {
     const prevCount = State.jobs.length;
     State.jobs = tick.jobs;
-    const countEl = $("navJobsCount");
-    if (countEl) countEl.textContent = tick.jobs.length;
+      const countEl = $("navJobsCount");
+      if (countEl) countEl.textContent = tick.jobs.length;
+      updateMobileNavCount("mobileNavJobs", "📋 Задачи импорта", tick.jobs.length);
 
     if (prevCount > 0 && tick.jobs.length < prevCount) {
       fetchHistory();

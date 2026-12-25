@@ -55,6 +55,17 @@
         </button>
       </nav>
 
+      <label class="mobile-nav" for="mobileNavSelect">
+        <span>Раздел</span>
+        <select id="mobileNavSelect" aria-label="Раздел приложения" onchange="switchTab(this.value)">
+          <option value="tab-add">➕ Добавить релиз</option>
+          <option id="mobileNavJobs" value="tab-jobs">📋 Задачи импорта</option>
+          <option id="mobileNavMux" value="tab-mux">🎛️ Mux Studio</option>
+          <option id="mobileNavTorrents" value="tab-torrents">⬇️ Раздачи qBit</option>
+          <option id="mobileNavHistory" value="tab-history">📜 История</option>
+        </select>
+      </label>
+
       <!-- Right Header Widgets -->
       <div class="header-widgets">
         <div class="header-statuses">
@@ -361,12 +372,12 @@
 
           <div id="muxActiveWorkspace" style="display: none;">
             <!-- Header for active Mux Release -->
-            <div class="card-header">
+            <div class="card-header mux-release-header">
               <div>
                 <div class="card-title" id="muxReleaseTitle">—</div>
                 <div class="card-subtitle" id="muxReleaseSubtitle">—</div>
               </div>
-              <div style="display: flex; gap: 8px;" id="muxHeaderBadges">
+              <div class="mux-header-badges" id="muxHeaderBadges">
                 <span class="badge badge-purple" id="muxStatusBadge">needs_mux</span>
               </div>
             </div>
@@ -419,12 +430,12 @@
             </div>
 
             <!-- Section 3: Action Buttons -->
-            <div style="margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
-              <div style="display: flex; gap: 8px;">
+            <div class="mux-action-bar">
+              <div class="mux-action-group">
                 <button id="cancelMux" class="btn btn-secondary" onclick="cancelCurrentMux()" style="display:none">Остановить склейку</button>
                 <button id="skipMux" class="btn btn-secondary" onclick="handleSkipMux()">⏩ Оставить без склейки (Skip)</button>
               </div>
-              <div style="display: flex; gap: 8px;">
+              <div class="mux-action-group">
                 <button class="btn btn-success" id="btnStartMux" onclick="handleStartMux()">
                   <span>🚀 Запустить склейку mkvmerge</span>
                 </button>

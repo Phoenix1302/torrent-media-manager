@@ -53,6 +53,8 @@ function formatSizeRu(bytes) {
 function switchTab(tabId) {
   State.currentTab = tabId;
   window.location.hash = tabId;
+  const mobileNav = $('mobileNavSelect');
+  if (mobileNav) mobileNav.value = tabId;
 
   document.querySelectorAll(".nav-tab-btn").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
@@ -66,6 +68,11 @@ function switchTab(tabId) {
   if (tabId === "tab-torrents") fetchTorrents();
   if (tabId === "tab-history") fetchHistory();
   if (tabId === "tab-mux") updateMuxJobsList();
+}
+
+function updateMobileNavCount(optionId, label, count) {
+  const option = $(optionId);
+  if (option) option.textContent = `${label} · ${count}`;
 }
 
 /* ==========================================================================
